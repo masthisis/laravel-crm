@@ -2,13 +2,19 @@
 
 namespace App\Services\Leads;
 
+use App\Filament\Agent\Pages\MyReferrals;
 use App\Models\CrmReferral;
+use App\Models\Customer;
 use App\Models\LeadAssignment;
 use App\Models\LeadContact;
 use App\Models\LeadEntry;
 use App\Models\LeadEvent;
 use App\Models\LeadSource;
+use App\Models\ReferralBatch;
 use App\Models\User;
+use App\Support\Roles;
+use Filament\Notifications\Actions\Action;
+use Filament\Notifications\Notification;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
@@ -51,7 +57,8 @@ class ReferralService
      * @param  string  $strategy  single | round_robin
      * @param  string|null  $note  admin note ≤ 255 (referral description keeps 100)
      * @param  bool  $force  re-assign despite the 30-day duplicate window
-     * @return array{status: string, assigned?: int, by_operator?: array<string, int>, duplicates?: list<array<string, mixed>>, count?: int}
+     * @param  int  $rotation  round-robin start, so a multi-source run keeps one rotation instead of restarting at the first operator
+     * @return array{status: string, assigned?: int, by_operator?: array<string, int>, duplicates?: list<array<string, mixed>>, count?: int, targets?: int}
      */
     public function assign(
         LeadSource|int|string $source,
@@ -61,11 +68,16 @@ class ReferralService
         ?string $note = null,
         bool $force = false,
         ?int $assignedBy = null,
+        int $rotation = 0,
     ): array {
-        $source = $source instanceof LeadSource ? $source : LeadSource::query()->where('slug', $source)->firstOrFail();
+        $source = match (true) {
+            $source instanceof LeadSource => $source,
+            is_int($source) => LeadSource::query()->findOrFail($source),
+            default => LeadSource::query()->where('slug', $source)->firstOrFail(),
+        };
 
         if (count($entryIds) > $this->maxTargets) {
-            throw new RuntimeException('Too many targets (max '.$this->maxTargets.')');
+            throw new RuntimeException('تعداد مقصدها بیش از حد است (حداکثر '.$this->maxTargets.')');
         }
 
         $strategy = in_array($strategy, [LeadAssignment::STRATEGY_SINGLE, LeadAssignment::STRATEGY_ROUND_ROBIN], true)
@@ -75,7 +87,7 @@ class ReferralService
         // 1. Eligible operators only.
         $operators = User::query()->eligibleOperators()->whereIn('id', $operatorIds)->get();
         if ($operators->isEmpty()) {
-            throw new RuntimeException('No eligible operators selected (active, may receive referrals, with an extension)');
+            throw new RuntimeException('هیچ اپراتور واجد شرایطی انتخاب نشده است (فعال، مجاز به دریافت ارجاع و دارای داخلی)');
         }
 
         // 2. Targets re-checked: the entries must still exist; entries
@@ -90,7 +102,7 @@ class ReferralService
             ->get();
 
         if ($entries->isEmpty()) {
-            throw new RuntimeException('No valid targets');
+            throw new RuntimeException('مقصد معتبری وجود ندارد');
         }
 
         // 3. Unique by phone: keep the latest entry as the trigger.
@@ -110,19 +122,20 @@ class ReferralService
                     'status' => 'confirm',
                     'duplicates' => $duplicates,
                     'count' => count($duplicates),
+                    'targets' => count($targets), // none of them were assigned
                 ];
             }
         }
 
-        // 5. Distribute.
-        $operatorList = $operators->values();
+        // 5. Distribute, in the order the operators were chosen (not the database order).
+        $operatorList = $operators->sortBy(fn (User $u) => array_search($u->id, $operatorIds))->values();
         $assigned = [];
         $byOperator = [];
 
         foreach (array_values($targets) as $index => $entry) {
             /** @var User $operator */
             $operator = $strategy === LeadAssignment::STRATEGY_ROUND_ROBIN
-                ? $operatorList[$index % $operatorList->count()]
+                ? $operatorList[($rotation + $index) % $operatorList->count()]
                 : $operatorList[0];
 
             $referral = $this->assignOne($source, $entry, $operator, $strategy, $note, $assignedBy);
@@ -131,12 +144,75 @@ class ReferralService
             $byOperator[$code] = ($byOperator[$code] ?? 0) + 1;
         }
 
-        // 7. Answer.
+        // 7. Tell each agent what landed in their «ارجاع روز».
+        foreach ($operatorList as $operator) {
+            $count = $byOperator[$operator->operatorCode() ?? ''] ?? 0;
+            if ($count > 0) {
+                Notification::make()
+                    ->title($count.' لید جدید در ارجاع روز')
+                    ->icon('heroicon-o-inbox-arrow-down')
+                    ->actions([Action::make('open')->label('لیست ارجاع های روز')
+                        ->url(MyReferrals::getUrl(panel: 'agent'))])
+                    ->sendToDatabase($operator, isEventDispatched: true);
+            }
+        }
+
+        // 8. Answer.
         return [
             'status' => 'assigned',
             'assigned' => count($assigned),
             'by_operator' => $byOperator,
         ];
+    }
+
+    /**
+     * Bulk ارجاع of entries from any sources: runs assign() per source and
+     * records ONE referral_batches row for the whole run (when anything was assigned).
+     *
+     * @param  list<int>  $entryIds
+     * @param  list<int>  $operatorIds
+     * @return array{assigned: int, duplicates: int, skipped: int}
+     */
+    public function assignMany(
+        array $entryIds,
+        array $operatorIds,
+        ?string $note = null,
+        bool $force = false,
+        ?int $assignedBy = null,
+        ?string $sourceNote = null,
+    ): array {
+        $strategy = count($operatorIds) > 1 ? LeadAssignment::STRATEGY_ROUND_ROBIN : LeadAssignment::STRATEGY_SINGLE;
+        $assigned = 0;
+        $duplicates = 0;
+        $skipped = 0;
+        $perAgent = [];
+
+        try {
+            $bySource = LeadEntry::query()->whereIn('id', $entryIds)->get(['id', 'source_id'])->groupBy('source_id');
+            foreach ($bySource as $sourceId => $entries) {
+                $result = $this->assign((int) $sourceId, $entries->pluck('id')->all(), $operatorIds, $strategy, $note, $force, $assignedBy, $assigned);
+                $assigned += $result['assigned'] ?? 0;
+                $duplicates += $result['count'] ?? 0;
+                $skipped += $result['targets'] ?? 0;
+                foreach ($result['by_operator'] ?? [] as $code => $n) {
+                    $perAgent[$code] = ($perAgent[$code] ?? 0) + $n;
+                }
+            }
+        } finally {
+            // Written even when a later source throws: earlier sources were already assigned.
+            if ($assigned > 0) {
+                $names = User::query()->whereIn('exten', array_keys($perAgent))->pluck('name', 'exten');
+                ReferralBatch::create([
+                    'user_id' => $assignedBy,
+                    'strategy' => $strategy === LeadAssignment::STRATEGY_SINGLE ? ReferralBatch::STRATEGY_SINGLE : ReferralBatch::STRATEGY_DISTRIBUTE,
+                    'total' => $assigned,
+                    'per_agent' => collect($perAgent)->mapWithKeys(fn ($n, $code) => [($names[$code] ?? '—')." ({$code})" => $n])->all(),
+                    'source_note' => $sourceNote,
+                ]);
+            }
+        }
+
+        return ['assigned' => $assigned, 'duplicates' => $duplicates, 'skipped' => $skipped];
     }
 
     /**
@@ -154,7 +230,7 @@ class ReferralService
             $contact = $entry->contact;
             $exten = $operator->operatorCode();
             if ($exten === null) {
-                throw new RuntimeException('Operator has no extension');
+                throw new RuntimeException('اپراتور داخلی ندارد');
             }
 
             $leadType = $source->resolveLeadType($entry->payload) ?? 'lead_from_admin';
@@ -265,27 +341,72 @@ class ReferralService
      * code was missing (11 #5): only the assigned operator or an admin
      * may close a referral.
      */
+    /**
+     * An agent leaves: close their open referrals and either hand the
+     * leads to other agents (round robin, despite the duplicate window)
+     * or release them, so they show as «ارجاع نشده» in the lead list.
+     *
+     * @param  list<int>  $toOperatorIds  empty = release
+     * @return int referrals handed over or released
+     */
+    public function handOver(User $agent, array $toOperatorIds = [], ?int $by = null): int
+    {
+        $code = $agent->operatorCode();
+        if ($code === null) {
+            return 0;
+        }
+
+        $open = CrmReferral::query()->where('reagent_code', $code)->where('status', CrmReferral::STATUS_OPEN)->get();
+        if ($open->isEmpty()) {
+            return 0;
+        }
+
+        DB::transaction(function () use ($open, $agent) {
+            CrmReferral::query()->whereKey($open->modelKeys())->update(['status' => CrmReferral::STATUS_CLOSED, 'closed_at' => now()]);
+            LeadContact::query()->whereIn('phone', $open->pluck('phone'))->where('owner_operator_id', $agent->id)
+                ->update(['owner_operator_id' => null, 'owner_code' => null, 'owner_assigned_at' => null]);
+        });
+
+        if ($toOperatorIds !== []) {
+            foreach ($open->whereNotNull('entry_id')->groupBy('source_id') as $sourceId => $referrals) {
+                $this->assign((int) $sourceId, $referrals->pluck('entry_id')->map(fn ($id) => (int) $id)->all(), $toOperatorIds,
+                    count($toOperatorIds) > 1 ? LeadAssignment::STRATEGY_ROUND_ROBIN : LeadAssignment::STRATEGY_SINGLE, null, true, $by);
+            }
+        }
+
+        return $open->count();
+    }
+
     public function reject(int|CrmReferral $referral, string $course, string $reason, ?User $operator = null): CrmReferral
     {
         $referral = $referral instanceof CrmReferral ? $referral : CrmReferral::query()->findOrFail($referral);
 
-        if ($operator !== null && ! $operator->hasAnyRole(['admin', 'super_admin'])) {
-            $mine = LeadAssignment::query()
-                ->where('crm_referral_id', $referral->id)
-                ->where('operator_id', $operator->id)
-                ->exists();
+        if ($operator !== null && ! $operator->hasAnyRole(Roles::managers())) {
+            // Imported legacy referrals have no assignment row: the agent code on the referral is ownership too.
+            $mine = ($operator->operatorCode() !== null && $operator->operatorCode() === $referral->reagent_code)
+                || LeadAssignment::query()
+                    ->where('crm_referral_id', $referral->id)
+                    ->where('operator_id', $operator->id)
+                    ->exists();
 
             if (! $mine) {
-                throw new RuntimeException('This referral is not assigned to you');
+                throw new RuntimeException('این ارجاع به شما اختصاص داده نشده است');
             }
         }
 
+        $followUp = $referral->follow_up_at;
         $referral->fill([
             'status' => CrmReferral::STATUS_CLOSED,
             'course' => $course,
             'agent_description' => $reason,
             'closed_at' => now(),
         ])->save();
+
+        // The customer reminder written with this referral's follow-up closes with it (the notifier skips closed referrals).
+        if ($followUp !== null && ($customerId = $referral->contact?->customer_id) !== null) {
+            Customer::query()->whereKey($customerId)->where('reminder_at', $followUp)->whereNull('reminder_done_at')
+                ->update(['reminder_done_at' => now()]);
+        }
 
         $assignment = LeadAssignment::query()->where('crm_referral_id', $referral->id)->first();
         $operatorModel = $operator ?? ($assignment !== null ? User::query()->find($assignment->operator_id) : null);

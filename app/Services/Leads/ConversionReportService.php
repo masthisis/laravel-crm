@@ -2,10 +2,12 @@
 
 namespace App\Services\Leads;
 
-use App\Models\LeadAssignment;
+use App\Models\CrmCodeList;
+use App\Models\CrmInvoice;
+use App\Models\CrmLeadType;
 use App\Models\LeadEvent;
-use App\Models\Order;
-use App\Models\Subscription;
+use App\Models\LeadSource;
+use App\Models\User;
 use App\Support\Jalali;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -24,12 +26,15 @@ use Illuminate\Support\Facades\DB;
  */
 class ConversionReportService
 {
+    public const NO_SOURCE_LABEL = 'بدون منبع';
+
     /**
      * @param  array{from: Carbon, to: Carbon}  $referralRange
      * @param  array{from: Carbon, to: Carbon}  $purchaseRange
-     * @param  array{kind: 'order'|'subscription', product_ids?: list<int>, plan?: string}  $purchaseDefinition
+     * @param  array{kind: 'order'|'subscription', product_ids?: list<int>}  $purchaseDefinition  subscription = an app plan order (products 62/63/64)
      * @param  'history'|'owner'  $view
-     * @param  'weekly'|'monthly'|'agent'  $grouping
+     * @param  int|null  $operatorId  only this agent's referrals (an agent's own report)
+     * @param  'weekly'|'monthly'|'agent'|'source'|'source_agent'  $grouping
      * @return list<array<string, mixed>>
      */
     public function report(
@@ -38,103 +43,55 @@ class ConversionReportService
         array $purchaseDefinition,
         string $view = 'history',
         string $grouping = 'agent',
+        ?int $operatorId = null,
     ): array {
-        $assignments = LeadAssignment::query()
-            ->whereBetween('created_at', [$referralRange['from'], $referralRange['to']])
-            ->with(['contact'])
-            ->orderBy('created_at')
-            ->get();
+        // One set-based query: every referral in range with its source and a
+        // "converted" flag computed by EXISTS (no per-row queries in PHP).
+        $rows = $this->assignmentRows($referralRange, $purchaseRange, $purchaseDefinition, $view, $operatorId);
 
-        // Purchases as [contact_id => list of purchase datetimes].
-        $purchases = $this->purchasesByContact($purchaseRange, $purchaseDefinition);
+        $operators = User::query()->whereIn('id', $rows->pluck('operator_id')->filter()->unique())->pluck('name', 'id');
+        $sources = LeadSource::query()->whereIn('id', $rows->pluck('source_id')->filter()->unique())->get()->keyBy('id');
 
-        // Rejections: contact + operator + time — ends responsibility.
-        $rejects = collect();
-        $rejectRows = LeadEvent::query()->where('type', LeadEvent::TYPE_REJECT)->whereNotNull('ref_id')->get();
-        foreach ($rejectRows as $reject) {
-            $refOperator = DB::table('lead_assignments')
-                ->where('crm_referral_id', $reject->ref_id)
-                ->value('operator_id');
-            $rejects->push(['contact_id' => $reject->contact_id, 'operator_id' => $refOperator, 'at' => $reject->created_at]);
-        }
-
-        // Bucket per grouping.
         $buckets = [];
+        foreach ($rows as $row) {
+            $at = Carbon::parse($row->created_at);
+            [$sourceKey, $sourceLabel, $color] = $this->sourceBucket($row, $sources);
+            $agentLabel = $operators[$row->operator_id] ?? 'کارشناس #'.$row->operator_id;
 
-        foreach ($assignments as $assignment) {
-            $contactId = $assignment->contact_id;
-            $referredAt = $assignment->created_at;
-            $bucketKey = $grouping === 'agent'
-                ? 'op-'.$assignment->operator_id
-                : $this->bucketKey($referredAt, $grouping);
+            [$key, $label] = match ($grouping) {
+                'agent' => ['op-'.$row->operator_id, $agentLabel],
+                'source' => [$sourceKey, $sourceLabel],
+                'source_agent' => [$sourceKey.'|'.$row->operator_id, $sourceLabel.' — '.$agentLabel],
+                default => [$this->bucketKey($at, $grouping), $this->bucketLabel($at, $grouping)],
+            };
 
-            $bucket = $buckets[$bucketKey] ??= [
-                'key' => $bucketKey,
-                'label' => $grouping === 'agent' ? ($assignment->operator->name ?? 'کارشناس #'.$assignment->operator_id) : $this->bucketLabel($referredAt, $grouping),
-                'operator_id' => $assignment->operator_id,
-                'contacts' => collect(), // DISTINCT contact ids per bucket
-                'converted' => collect(),
-                'buyers' => collect(),
-                'subscriptions' => 0,
+            $bucket = &$buckets[$key];
+            $bucket ??= [
+                'key' => $key, 'label' => $label, 'operator_id' => $row->operator_id,
+                'color' => str_starts_with($grouping, 'source') ? $color : null,
+                'contacts' => [], 'converted' => [], // DISTINCT contact ids
             ];
-
-            $bucket['contacts']->push($contactId);
-
-            // Purchase matching for this assignment.
-            $contactPurchases = $purchases->get($contactId, collect());
-            $relevant = $contactPurchases->filter(
-                static fn (Carbon $at) => $at->gte($referredAt),
-            );
-
-            if ($relevant->isEmpty()) {
-                continue;
-            }
-
-            if ($view === 'history') {
-                // Every agent the lead was referred to before it.
-                $bucket['converted']->push($contactId);
-                $bucket['buyers']->push($contactId);
-            } else {
-                // Owner view: the latest assignment before the purchase,
-                // unless that agent rejected the referral first.
-                foreach ($relevant as $purchaseAt) {
-                    $owner = $this->ownerAt($contactId, $purchaseAt, $rejects);
-                    if ($owner === null || $owner === $assignment->operator_id) {
-                        if ($owner === $assignment->operator_id) {
-                            $bucket['converted']->push($contactId);
-                            $bucket['buyers']->push($contactId);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Subscription count per bucket (purchase definition = subscription plan).
-        if ($purchaseDefinition['kind'] === 'subscription') {
-            foreach ($buckets as &$bucket) {
-                $bucket['subscriptions'] = Subscription::query()
-                    ->whereIn('customer_id', $bucket['contacts']->unique()->values())
-                    ->whereBetween('started_at', [$purchaseRange['from'], $purchaseRange['to']])
-                    ->when($purchaseDefinition['plan'] ?? null, static fn ($q, $plan) => $q->where('interval', $plan))
-                    ->count();
+            $bucket['contacts'][$row->contact_id] = true;
+            if ($row->converted) {
+                $bucket['converted'][$row->contact_id] = true;
             }
             unset($bucket);
         }
 
         return collect($buckets)
-            ->map(static function (array $bucket) {
-                $contacts = $bucket['contacts']->unique()->count();
-                $converted = $bucket['converted']->unique()->count();
-                $buyers = $bucket['buyers']->unique()->count();
+            ->map(static function (array $b) {
+                $referred = count($b['contacts']);
+                $converted = count($b['converted']);
 
                 return [
-                    'key' => $bucket['key'],
-                    'label' => $bucket['label'],
-                    'referred' => $contacts,
+                    'key' => $b['key'],
+                    'operator_id' => $b['operator_id'],
+                    'label' => $b['label'],
+                    'color' => $b['color'],
+                    'referred' => $referred,
                     'converted' => $converted,
-                    'buyers' => $buyers,
-                    'rate' => $contacts > 0 ? round($converted / $contacts * 100, 1) : 0.0,
-                    'subscriptions' => $bucket['subscriptions'],
+                    'buyers' => $converted,
+                    'rate' => $referred > 0 ? round($converted / $referred * 100, 1) : 0.0,
                 ];
             })
             ->sortByDesc('referred')
@@ -143,72 +100,83 @@ class ConversionReportService
     }
 
     /**
-     * Purchases grouped by contact id.
+     * The lead source of a referral = the source it was made from
+     * (lead_assignments.source_id, copied from crm_referrals.source_id —
+     * the same one the commission sync and the agent board use). Legacy
+     * referrals have none, so fall back to the lead_type, mapped to the one
+     * LeadSource that owns that lead_type when it is unambiguous (done in
+     * SQL, see sourceExpression()), else a bucket labelled by the lead type
+     * (CrmLeadType::nameOf, as the board does). No lead_type: «بدون منبع».
      *
-     * @param  array{from: Carbon, to: Carbon}  $range
-     * @param  array{kind: 'order'|'subscription', product_ids?: list<int>, plan?: string}  $definition
-     * @return Collection<int, Collection<int, Carbon>>
+     * @return array{0: string, 1: string, 2: string} key, label, colour
      */
-    private function purchasesByContact(array $range, array $definition): Collection
+    private function sourceBucket(object $row, Collection $sources): array
     {
-        $map = collect();
+        if ($row->source_id !== null && $sources->has($row->source_id)) {
+            $source = $sources[$row->source_id];
 
-        if ($definition['kind'] === 'subscription') {
-            $rows = Subscription::query()
-                ->whereBetween('started_at', [$range['from'], $range['to']])
-                ->when($definition['plan'] ?? null, static fn ($q, $plan) => $q->where('interval', $plan))
-                ->get(['customer_id', 'started_at']);
-        } else {
-            // A paid order. The generic orders table stores sold_at.
-            $rows = Order::query()
-                ->whereBetween('sold_at', [$range['from'], $range['to']])
-                ->get(['customer_id', 'sold_at', 'product_id']);
+            return ['src-'.$source->id, $source->name, $source->color ?? '#64748B'];
         }
 
-        foreach ($rows as $row) {
-            $at = Carbon::parse($definition['kind'] === 'subscription' ? $row->started_at : $row->sold_at);
-            $productId = $row->product_id ?? null;
+        return $row->crm_lead_type
+            ? ['lt-'.$row->crm_lead_type, CrmLeadType::nameOf($row->crm_lead_type), '#64748B']
+            : ['none', self::NO_SOURCE_LABEL, '#94A3B8'];
+    }
 
-            if ($definition['kind'] === 'order' && ! empty($definition['product_ids'])) {
-                if ($productId === null || ! in_array((int) $productId, $definition['product_ids'], true)) {
-                    continue;
-                }
-            }
+    /** @return array{0: string, 1: list<mixed>} SQL + bindings: source id, or the unambiguous source of the lead_type */
+    private function sourceExpression(): array
+    {
+        $map = LeadSource::query()->whereNotNull('crm_lead_type')->get(['id', 'crm_lead_type'])
+            ->groupBy('crm_lead_type')->filter(static fn ($g) => $g->count() === 1);
 
-            if (! $map->has($row->customer_id)) {
-                $map->put($row->customer_id, collect());
-            }
-            $map->get($row->customer_id)->push($at);
+        if ($map->isEmpty()) {
+            return ['a.source_id', []];
         }
 
-        return $map;
+        $when = $map->map(static fn ($g) => 'when ? then '.(int) $g->first()->id)->implode(' ');
+
+        return ["coalesce(a.source_id, case a.crm_lead_type {$when} end)", $map->keys()->all()];
     }
 
     /**
-     * The agent holding the lead at purchase time: the latest assignment
-     * before it, unless that agent rejected the referral first.
+     * @param  array{from: Carbon, to: Carbon}  $referralRange
+     * @param  array{from: Carbon, to: Carbon}  $purchaseRange
+     * @param  array{kind: 'order'|'subscription', product_ids?: list<int>}  $definition
+     * @return Collection<int, object>
      */
-    private function ownerAt(int $contactId, Carbon $purchaseAt, $rejects): ?int
+    private function assignmentRows(array $referralRange, array $purchaseRange, array $definition, string $view, ?int $operatorId): Collection
     {
-        $latest = LeadAssignment::query()
-            ->where('contact_id', $contactId)
-            ->where('created_at', '<=', $purchaseAt)
-            ->orderByDesc('created_at')
-            ->orderByDesc('id')
-            ->first();
+        $productIds = $definition['kind'] === 'subscription'
+            ? CrmCodeList::codes('product_group.app')
+            : ($definition['product_ids'] ?? []);
 
-        if ($latest === null) {
-            return null;
+        // A paid purchase of the contact at or after this referral, inside the purchase range.
+        $purchase = 'select 1 from crm_invoices i join lead_contacts c on c.customer_id = i.customer_id'
+            .' where c.id = a.contact_id and i.status = ? and i.paid_at between ? and ? and i.paid_at >= a.created_at';
+        $bindings = [CrmInvoice::STATUS_PAID, $purchaseRange['from']->toDateTimeString(), $purchaseRange['to']->toDateTimeString()];
+
+        if ($productIds !== []) {
+            $purchase .= ' and exists (select 1 from crm_invoice_lines ln where ln.crm_invoice_id = i.id and ln.product_id in ('
+                .implode(',', array_map('intval', $productIds)).'))';
         }
 
-        $rejected = $rejects->first(
-            static fn (array $r) => $r['contact_id'] === $contactId
-                && $r['operator_id'] === $latest->operator_id
-                && $r['at'] !== null
-                && Carbon::parse($r['at'])->lte($purchaseAt),
-        );
+        if ($view !== 'history') {
+            // Owner view: the agent holding the lead at purchase time (latest
+            // assignment before it), unless that agent rejected the referral first.
+            $purchase .= ' and (select l.operator_id from lead_assignments l where l.contact_id = a.contact_id and l.created_at <= i.paid_at'
+                .' order by l.created_at desc, l.id desc limit 1) = a.operator_id'
+                .' and not exists (select 1 from lead_events e join lead_assignments ra on ra.crm_referral_id = e.ref_id'
+                .' where e.type = ? and e.contact_id = a.contact_id and ra.operator_id = a.operator_id and e.created_at <= i.paid_at)';
+            $bindings[] = LeadEvent::TYPE_REJECT;
+        }
 
-        return $rejected !== null ? null : $latest->operator_id;
+        [$sourceSql, $sourceBindings] = $this->sourceExpression();
+
+        return DB::table('lead_assignments as a')
+            ->selectRaw("a.contact_id, a.operator_id, a.crm_lead_type, a.created_at, {$sourceSql} as source_id, case when exists ({$purchase}) then 1 else 0 end as converted", [...$sourceBindings, ...$bindings])
+            ->whereBetween('a.created_at', [$referralRange['from']->toDateTimeString(), $referralRange['to']->toDateTimeString()])
+            ->when($operatorId !== null, fn ($q) => $q->where('a.operator_id', $operatorId))
+            ->get();
     }
 
     private function bucketKey(Carbon $at, string $grouping): string

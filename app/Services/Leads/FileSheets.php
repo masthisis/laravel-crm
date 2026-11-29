@@ -15,7 +15,8 @@ final class FileSheets
 {
     public const MAX_BYTES = 10 * 1024 * 1024;
 
-    public const MAX_ROWS = 20000;
+    /** Rows are imported in small chunks, so the cap is about data size, not request time. */
+    public const MAX_ROWS = 100000;
 
     /** @return list<list<list<string|null>>>  [sheetIndex][rowIndex][colIndex] */
     public static function read(string $path, string $format): array
@@ -26,7 +27,7 @@ final class FileSheets
             'csv', 'txt' => [self::readCsv($path)],
             'xlsx' => [self::readXlsx($path)],
             'ods' => [self::readOds($path)],
-            default => throw new RuntimeException("Unsupported file format: {$format}"),
+            default => throw new RuntimeException("قالب فایل پشتیبانی نمی‌شود: {$format}"),
         };
     }
 
@@ -40,39 +41,65 @@ final class FileSheets
     /** @return list<list<string|null>> */
     private static function readCsv(string $path): array
     {
-        $handle = fopen($path, 'r');
-        if ($handle === false) {
-            throw new RuntimeException('Cannot open file');
-        }
-
-        // Detect the delimiter from the first line.
-        $first = (string) fgets($handle);
-        rewind($handle);
-        $delimiter = ',';
-        $best = 0;
-        foreach ([',', ';', "\t", '|'] as $candidate) {
-            $count = substr_count($first, $candidate);
-            if ($count > $best) {
-                $best = $count;
-                $delimiter = $candidate;
-            }
-        }
-
         $rows = [];
-        $line = 0;
-        while (($row = fgetcsv($handle, 0, $delimiter)) !== false) {
-            if ($line++ >= self::MAX_ROWS) {
-                throw new RuntimeException('File exceeds the 20,000-row limit');
-            }
-
-            $rows[] = array_map(
-                static fn ($cell) => trim((string) $cell) === '' ? null : trim((string) $cell),
-                $row,
-            );
+        foreach (self::csvRows($path) as $row) {
+            $rows[] = $row;
         }
-        fclose($handle);
 
         return $rows;
+    }
+
+    /**
+     * Streams csv records one by one (constant memory), so a chunked import
+     * never loads the whole file.
+     *
+     * @return \Generator<int, list<string|null>>
+     */
+    public static function csvRows(string $path): \Generator
+    {
+        $handle = @fopen($path, 'r');
+        if ($handle === false) {
+            throw new RuntimeException('فایل باز نمی‌شود');
+        }
+
+        try {
+            // Detect the delimiter from the first line.
+            $first = (string) fgets($handle);
+            rewind($handle);
+            $delimiter = ',';
+            $best = 0;
+            foreach ([',', ';', "\t", '|'] as $candidate) {
+                $count = substr_count($first, $candidate);
+                if ($count > $best) {
+                    $best = $count;
+                    $delimiter = $candidate;
+                }
+            }
+
+            $line = 0;
+            while (($row = fgetcsv($handle, 0, $delimiter)) !== false) {
+                if ($line++ >= self::MAX_ROWS + 1) {
+                    throw new RuntimeException('فایل از حد مجاز '.number_format(self::MAX_ROWS).' ردیف بیشتر است');
+                }
+
+                yield array_map(
+                    static fn ($cell) => trim((string) $cell) === '' ? null : trim((string) $cell),
+                    $row,
+                );
+            }
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    /** Writes sheet rows as a comma csv so every format can be streamed. */
+    public static function writeCsv(array $rows, string $path): void
+    {
+        $out = fopen($path, 'w');
+        foreach ($rows as $row) {
+            fputcsv($out, array_map(static fn ($c) => $c ?? '', $row));
+        }
+        fclose($out);
     }
 
     /** @return list<list<string|null>> */
@@ -87,7 +114,7 @@ final class FileSheets
 
         $xml = simplexml_load_string((string) file_get_contents($sheetPath));
         if ($xml === false) {
-            throw new RuntimeException('Broken xlsx sheet');
+            throw new RuntimeException('برگه xlsx خراب است');
         }
 
         $rows = [];
@@ -126,12 +153,12 @@ final class FileSheets
     private static function openWorkbook(string $path): array
     {
         if (! is_readable($path) || filesize($path) > self::MAX_BYTES) {
-            throw new RuntimeException('File too large or unreadable (limit 10 MB)');
+            throw new RuntimeException('فایل بیش از حد بزرگ یا ناخوانا است (حداکثر ۱۰ مگابایت)');
         }
 
         $zip = new ZipArchive;
         if ($zip->open($path) !== true) {
-            throw new RuntimeException('Cannot open workbook archive');
+            throw new RuntimeException('بایگانی فایل اکسل باز نمی‌شود');
         }
 
         $sharedStrings = [];
@@ -190,7 +217,7 @@ final class FileSheets
     {
         $zip = new ZipArchive;
         if ($zip->open($path) !== true) {
-            throw new RuntimeException('Cannot open ODS archive');
+            throw new RuntimeException('بایگانی ODS باز نمی‌شود');
         }
 
         $content = $zip->getFromName('content.xml');
@@ -201,7 +228,7 @@ final class FileSheets
 
         $xml = simplexml_load_string($content);
         if ($xml === false) {
-            throw new RuntimeException('Broken ODS content');
+            throw new RuntimeException('محتوای ODS خراب است');
         }
 
         $rows = [];

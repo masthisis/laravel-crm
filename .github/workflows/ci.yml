@@ -18,6 +18,18 @@ jobs:
       matrix:
         php: ['8.3', '8.4']
 
+    # Tests run on PostgreSQL, the CRM's database everywhere.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: crm_test
+          POSTGRES_USER: crm
+          POSTGRES_PASSWORD: secret
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U crm -d crm_test" --health-interval 5s --health-timeout 5s --health-retries 10
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -26,7 +38,7 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: mbstring, xml, sqlite3, curl, zip, intl, bcmath
+          extensions: mbstring, xml, sqlite3, pdo_pgsql, curl, zip, intl, bcmath
           coverage: none
 
       - name: Install dependencies
@@ -46,3 +58,8 @@ jobs:
 
       - name: Run test suite
         run: vendor/bin/pest
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: 5432
+          DB_USERNAME: crm
+          DB_PASSWORD: secret

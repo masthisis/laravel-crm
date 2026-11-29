@@ -16,12 +16,12 @@ enum SourceType: string implements HasLabel
     public function getLabel(): string
     {
         return match ($this) {
-            self::FormEmbed => 'Embedded form',
-            self::Webhook => 'Webhook / API',
+            self::FormEmbed => 'فرم تعبیه‌شده',
+            self::Webhook => 'وب‌هوک / API',
             self::Api => 'API',
-            self::DatabaseSync => 'External DB sync',
-            self::Import => 'CSV import',
-            self::Manual => 'Manual entry',
+            self::DatabaseSync => 'همگام‌سازی پایگاه‌داده بیرونی',
+            self::Import => 'درون‌ریزی CSV',
+            self::Manual => 'ثبت دستی',
         };
     }
 }

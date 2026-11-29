@@ -44,6 +44,11 @@ class LeadContact extends Model
             'first_seen_at' => 'datetime',
             'last_seen_at' => 'datetime',
             'owner_assigned_at' => 'datetime',
+            'first_purchase_at' => 'datetime',
+            'last_purchase_at' => 'datetime',
+            'last_purchase_items' => 'array',
+            'purchased_after_assignment_at' => 'datetime',
+            'purchases_synced_at' => 'datetime',
         ];
     }
 
@@ -57,6 +62,30 @@ class LeadContact extends Model
     public function ownerOperator(): BelongsTo
     {
         return $this->belongsTo(User::class, 'owner_operator_id');
+    }
+
+    /** @return HasMany<CrmNote, $this> */
+    public function notes(): HasMany
+    {
+        return $this->hasMany(CrmNote::class);
+    }
+
+    /**
+     * The lead of a customer's phones (or of the customer row itself). Several contacts: the latest owner
+     * assignment first, never-assigned last, then the oldest contact.
+     */
+    public static function forPhones(array $phones, ?int $customerId = null): ?self
+    {
+        $phones = array_values(array_filter($phones));
+        if ($phones === [] && $customerId === null) {
+            return null;
+        }
+
+        return static::query()
+            ->where(fn ($q) => $q->when($phones !== [], fn ($w) => $w->whereIn('phone', $phones))
+                ->when($customerId !== null, fn ($w) => $w->orWhere('customer_id', $customerId)))
+            ->orderByRaw('owner_assigned_at is null')->orderByDesc('owner_assigned_at')->orderBy('id')
+            ->first();
     }
 
     /** @return HasMany<LeadEntry, $this> */

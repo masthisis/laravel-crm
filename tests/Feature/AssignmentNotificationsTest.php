@@ -1,85 +1,48 @@
 <?php
 
-use App\Models\Lead;
+use App\Models\Customer;
 use App\Models\LeadSource;
 use App\Models\User;
-use App\Services\LeadAssignmentService;
+use App\Services\Leads\LeadCaptureService;
+use App\Services\Leads\ReferralService;
 use App\Support\Roles;
+use Database\Seeders\LeadServiceSourceSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Support\Facades\Artisan;
 
-use function Pest\Laravel\assertDatabaseCount;
+use function Pest\Laravel\artisan;
 
 uses(RefreshDatabase::class);
 
+/** Agents hear about new referrals and their due reminders in the panel bell. */
 beforeEach(function () {
     $this->seed(RolesAndPermissionsSeeder::class);
-    $this->source = LeadSource::create(['name' => 'Blog form', 'slug' => 'blog-form']);
-    $this->agent = User::factory()->create();
-    $this->agent->assignRole(Roles::SALES_STAFF);
-    $this->service = app(LeadAssignmentService::class);
+    (new LeadServiceSourceSeeder)->run();
+    $this->source = LeadSource::query()->where('slug', 'starttraining')->firstOrFail();
+    $this->agent = User::factory()->create(['exten' => '107']);
+    $this->agent->assignRole(Roles::SALES_AGENT);
 });
 
-it('notifies the agent once when a batch of leads is assigned to them', function () {
-    $leads = Lead::factory()->count(3)->create([
-        'source_id' => $this->source->id,
-    ]);
+it('notifies each agent once per ارجاع batch with their count', function () {
+    $second = User::factory()->create(['exten' => '108']);
+    $second->assignRole(Roles::SUPPORT_AGENT);
+    $capture = app(LeadCaptureService::class);
+    $ids = collect(range(1, 3))->map(fn ($i) => $capture->capture($this->source, ['phone' => '912111000'.$i, 'origin_ref' => "n{$i}"])->entryId)->all();
 
-    $this->service->assignAll($leads, $this->agent);
+    app(ReferralService::class)->assign($this->source, $ids, [$this->agent->id, $second->id], 'round_robin', null, true);
 
-    // One summary notification, not one per lead.
-    assertDatabaseCount('notifications', 1);
+    $titles = collect([$this->agent, $second])->map(fn (User $u) => $u->notifications()->sole()->data['title'])->sort()->values()->all();
 
-    $notification = $this->agent->notifications()->first();
-
-    expect($notification->data['title'] ?? null)->toBe('You have 3 new leads');
+    expect($titles)->toBe(['1 لید جدید در ارجاع روز', '2 لید جدید در ارجاع روز']);
 });
 
-it('notifies each agent with their share when leads are distributed', function () {
-    $secondAgent = User::factory()->create();
-    $secondAgent->assignRole(Roles::SALES_STAFF);
+it('sends the morning digest only to agents with reminders due today', function () {
+    $idle = User::factory()->create(['exten' => '109']);
+    $idle->assignRole(Roles::SALES_AGENT);
+    Customer::query()->create(['name' => 'X', 'phone' => '9121234567', 'reminder_at' => now()->setTime(10, 0), 'reminder_operator_id' => $this->agent->id]);
 
-    $leads = Lead::factory()->count(4)->create([
-        'source_id' => $this->source->id,
-    ]);
+    artisan('crm:send-followup-digest')->assertSuccessful();
 
-    $this->service->distribute($leads, [$this->agent->id, $secondAgent->id]);
-
-    // Exactly one notification per agent that received leads.
-    assertDatabaseCount('notifications', 2);
-
-    $titles = [
-        $this->agent->notifications()->first()?->data['title'],
-        $secondAgent->notifications()->first()?->data['title'],
-    ];
-
-    expect($titles)->toContain('You have 2 new leads');
-});
-
-it('sends the follow-up digest only to agents with due follow-ups', function () {
-    $withDue = Lead::create([
-        'name' => 'Due',
-        'phone' => '+15550100',
-        'source_id' => $this->source->id,
-        'assigned_agent_id' => $this->agent->id,
-        'follow_up_at' => now()->subHour(),
-    ]);
-
-    $agentWithoutDue = User::factory()->create();
-    $agentWithoutDue->assignRole(Roles::SALES_STAFF);
-
-    Lead::create([
-        'name' => 'Not due',
-        'phone' => '+15550101',
-        'source_id' => $this->source->id,
-        'assigned_agent_id' => $agentWithoutDue->id,
-        'follow_up_at' => now()->addDays(3),
-    ]);
-
-    Artisan::call('crm:send-followup-digest');
-
-    expect(Artisan::output())->toContain('sent to 1 agent(s)')
-        ->and($this->agent->notifications()->count())->toBe(1)
-        ->and($agentWithoutDue->notifications()->count())->toBe(0);
+    expect($this->agent->notifications()->count())->toBe(1)
+        ->and($idle->notifications()->count())->toBe(0);
 });

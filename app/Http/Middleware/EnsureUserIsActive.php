@@ -19,14 +19,14 @@ class EnsureUserIsActive
     {
         $user = $request->user();
 
-        if ($user instanceof User && ! $user->is_active) {
+        if ($user instanceof User && $user->is_active === false) { // same rule as User::canAccessPanel
             Auth::guard('web')->logout();
             $request->session()->invalidate();
             $request->session()->regenerateToken();
 
             $login = str_starts_with($request->path(), 'admin') ? '/admin/login' : '/agent/login';
 
-            return redirect()->to($login)->withErrors(['email' => 'Your account has been deactivated.']);
+            return redirect()->to($login)->withErrors(['email' => 'حساب کاربری شما غیرفعال شده است.']);
         }
 
         return $next($request);

@@ -28,10 +28,10 @@ jobs:
             cd ${{ vars.PROD_PATH }}
             git fetch --all --tags
             git checkout "$RELEASE_TAG"
-            docker compose -f docker-compose.production.yml pull app worker scheduler
-            docker compose -f docker-compose.production.yml build nginx
-            docker compose -f docker-compose.production.yml up -d
-            docker compose -f docker-compose.production.yml exec -T app php artisan migrate --force
+            docker compose -f docker-compose.production.yml --env-file .env.production pull app worker scheduler
+            docker compose -f docker-compose.production.yml --env-file .env.production build nginx
+            docker compose -f docker-compose.production.yml --env-file .env.production up -d
+            docker compose -f docker-compose.production.yml --env-file .env.production exec -T app php artisan migrate --force
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
 

@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Services\Leads\LegacyCopyService;
+use App\Services\Legacy\LegacyGateway;
 use Illuminate\Console\Command;
 
 class CopyLegacyLeadsCommand extends Command
@@ -13,22 +14,22 @@ class CopyLegacyLeadsCommand extends Command
         {--chunk=1000 : Rows per step}
         {--max-steps=200 : Safety limit of steps per adapter}';
 
-    protected $description = 'Copy old-system lead tables into LeadService by id cursor (spec 05 §7)';
+    protected $description = 'کپی جدول‌های لید سامانه قدیمی به سرویس لید بر اساس نشانگر شناسه';
 
-    public function handle(LegacyCopyService $service): int
+    public function handle(LegacyCopyService $service, LegacyGateway $legacy): int
     {
-        if (! $service->legacyEnabled()) {
-            $this->error('Legacy connection disabled. Set LEGACY_DB_ENABLED=true plus LEGACY_DB_HOST/DATABASE/USERNAME/PASSWORD.');
+        if (! $legacy->enabled()) {
+            $this->error('اتصال سامانه قدیمی غیرفعال است. مقدار LEGACY_DB_ENABLED=true را همراه با LEGACY_DB_HOST/DATABASE/USERNAME/PASSWORD تنظیم کنید.');
 
             return self::FAILURE;
         }
 
         $adapters = $this->option('all')
-            ? array_keys(LegacyCopyService::adapters())
+            ? $service->adapters()
             : [(string) $this->option('adapter')];
 
-        if (! $this->option('all') && ! isset(LegacyCopyService::adapters()[$adapters[0]])) {
-            $this->error('Unknown adapter "'.$adapters[0].'". Available: '.implode(', ', array_keys(LegacyCopyService::adapters())));
+        if (! $this->option('all') && ! in_array($adapters[0], $service->adapters(), true)) {
+            $this->error('آداپتور ناشناخته «'.$adapters[0].'». موارد موجود: '.implode(', ', $service->adapters()));
 
             return self::FAILURE;
         }
@@ -37,7 +38,7 @@ class CopyLegacyLeadsCommand extends Command
         $maxSteps = max(1, (int) $this->option('max-steps'));
 
         foreach ($adapters as $adapter) {
-            $this->info("Copying {$adapter} …");
+            $this->info("در حال کپی {$adapter} …");
             $steps = 0;
             $total = 0;
 
@@ -47,11 +48,11 @@ class CopyLegacyLeadsCommand extends Command
                 $steps++;
 
                 if ($result['copied'] > 0) {
-                    $this->line("  step {$steps}: {$result['copied']} copied (cursor at {$result['last_id']})");
+                    $this->line("  مرحله {$steps}: {$result['copied']} مورد کپی شد (نشانگر: {$result['last_id']})");
                 }
             } while (! $result['done'] && $steps < $maxSteps);
 
-            $this->info("  done: {$total} new entries for {$adapter}");
+            $this->info("  پایان: {$total} ورودی جدید برای {$adapter}");
         }
 
         return self::SUCCESS;

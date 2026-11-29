@@ -10,6 +10,9 @@ services:
       WAIT_FOR_DB: "true"
       # Migrations run explicitly by the deploy pipeline (safer for prod).
       RUN_MIGRATIONS: "false"
+    volumes:
+      # Uploaded lead files and other app storage survive a container recreate.
+      - production_storage:/var/www/html/storage/app
     depends_on:
       postgres:
         condition: service_healthy
@@ -24,6 +27,12 @@ services:
       - "${APP_PORT:-80}:80"
     depends_on:
       - app
+    healthcheck:
+      # /up goes through php-fpm, so this also proves the app container answers.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/up || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: always
 
   worker:
@@ -33,6 +42,8 @@ services:
       APP_ENV: production
       CONTAINER_ROLE: queue
       WAIT_FOR_DB: "true"
+    volumes:
+      - production_storage:/var/www/html/storage/app
     depends_on:
       - app
     restart: always
@@ -46,6 +57,16 @@ services:
       APP_ENV: production
       CONTAINER_ROLE: scheduler
       WAIT_FOR_DB: "true"
+    depends_on:
+      - app
+    restart: always
+
+  # WebSocket server for live in-app notifications (Laravel Reverb), reached through nginx /app/.
+  reverb:
+    image: ${APP_IMAGE:-ghcr.io/masthisis/laravel-crm:latest}
+    env_file: .env.production
+    environment:
+      CONTAINER_ROLE: reverb
     depends_on:
       - app
     restart: always
@@ -74,3 +95,4 @@ services:
 volumes:
   production_pgdata:
   production_redisdata:
+  production_storage:

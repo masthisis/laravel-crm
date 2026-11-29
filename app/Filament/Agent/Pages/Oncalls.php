@@ -20,11 +20,9 @@ class Oncalls extends Page
 {
     protected static ?string $navigationIcon = 'heroicon-o-list-bullet';
 
-    protected static ?string $navigationGroup = 'کارتابل فروش';
-
     protected static ?string $title = 'شماره ها';
 
-    protected static ?int $navigationSort = 3;
+    protected static ?int $navigationSort = 4;
 
     protected static string $view = 'filament.agent.pages.oncalls';
 
@@ -44,8 +42,7 @@ class Oncalls extends Page
 
     public function mount(): void
     {
-        $this->date_start = now()->subDays(30)->toDateString();
-        $this->date_end = now()->toDateString();
+        // No default date range (as legacy oncalls.php): the queue shows every uncalled number, matching the counts above it.
         $this->loadRows();
     }
 
@@ -69,37 +66,41 @@ class Oncalls extends Page
             $query->where('queued_at', '<=', (Jalali::parse($this->date_end) ?? Carbon::parse($this->date_end))->endOfDay());
         }
 
-        $names = LeadContact::query()->pluck('name', 'phone');
         $outcomes = CrmOncallCategory::query()->orderBy('id')->get();
         $outcomeNames = $outcomes->pluck('name', 'id');
+
+        // One grouped query for every count (it was one query per outcome plus one for «تماس گرفته نشده»).
+        $byStatus = CrmOncall::query()->where('operator_id', $operatorId)->selectRaw('status, count(*) as c')->groupBy('status')->pluck('c', 'status');
         $counts = [];
-
         foreach ($outcomes as $outcome) {
-            $counts[$outcome->id] = CrmOncall::query()
-                ->where('operator_id', $operatorId)
-                ->where('status', $outcome->id)
-                ->count();
+            $counts[$outcome->id] = (int) ($byStatus[$outcome->id] ?? 0);
         }
+        $notCalled = (int) ($byStatus[''] ?? $byStatus[null] ?? 0);
 
-        $notCalled = CrmOncall::query()->where('operator_id', $operatorId)->whereNull('status')->count();
+        $oncalls = $query->orderByDesc('queued_at')->limit(300)->get();
 
-        $this->rows = $query->orderByDesc('queued_at')->limit(300)->get()->map(static function (CrmOncall $row) use ($names, $outcomeNames) {
-            $phone = $row->phone;
-            $contact = LeadContact::query()->where('phone', PhoneNormalizer::canonical($phone) ?? $phone)->first();
-            $customer = $contact?->customer_id !== null ? Customer::find($contact->customer_id) : null;
-            $queueCount = CrmOncall::query()->where('phone', $phone)->count();
+        // Everything the rows need is fetched for just these rows, in three queries total
+        // (it loaded all 77k lead contacts and ran ~550 queries for 300 rows).
+        $canonical = $oncalls->mapWithKeys(fn (CrmOncall $r) => [$r->phone => PhoneNormalizer::canonical($r->phone) ?? $r->phone]);
+        $contacts = LeadContact::query()->whereIn('phone', $canonical->unique()->values())->get(['phone', 'name', 'customer_id'])->keyBy('phone');
+        $customerIds = Customer::query()->whereIn('id', $contacts->pluck('customer_id')->filter()->unique()->values())->pluck('id')->flip();
+        $queueCounts = CrmOncall::query()->whereIn('phone', $oncalls->pluck('phone')->unique()->values())->selectRaw('phone, count(*) as c')->groupBy('phone')->pluck('c', 'phone');
+
+        $this->rows = $oncalls->map(static function (CrmOncall $row) use ($canonical, $contacts, $customerIds, $queueCounts, $outcomeNames) {
+            $contact = $contacts[$canonical[$row->phone]] ?? null;
+            $hasCustomer = $contact?->customer_id !== null && isset($customerIds[$contact->customer_id]);
 
             return [
                 'id' => $row->id,
-                'phone' => $phone,
-                'name' => $names[$phone] ?? (LeadContact::query()->where('phone', PhoneNormalizer::canonical($phone) ?? $phone)->value('name') ?? 'ناشناس'),
-                'has_customer' => $customer !== null,
-                'customer_url' => $customer !== null ? '/agent/customers/'.$customer->id : null,
-                'register_url' => '/agent/register/'.$phone,
+                'phone' => $row->phone,
+                'name' => $contact?->name ?? 'ناشناس',
+                'has_customer' => $hasCustomer,
+                'customer_url' => $hasCustomer ? CustomerFile::getUrl(['user' => $contact->customer_id], panel: 'agent') : null,
+                'register_url' => CustomerFile::getUrl(['phone' => $canonical[$row->phone]], panel: 'agent'),
                 'category' => $row->category,
                 'queued_at' => $row->queued_at,
                 'status' => $row->status === null ? 'تماس گرفته نشده' : ($outcomeNames[$row->status] ?? $row->status),
-                'has_history' => $queueCount > 1,
+                'has_history' => ($queueCounts[$row->phone] ?? 0) > 1,
             ];
         })->values()->all();
 

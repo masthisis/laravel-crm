@@ -1,47 +1,47 @@
 <x-filament-panels::page>
-    <div class="flex flex-col gap-4">
+    @if ($batch = $this->getActiveBatch())
         <x-filament::section>
-            <x-slot:heading>Import leads from CSV</x-slot:heading>
-            <x-slot:description>
-                Upload a CSV, pick (or create) the source these leads came from, and optionally assign them
-                right away — all to one agent or spread evenly across the team.
-            </x-slot:description>
+            <x-slot:heading>در حال ورود {{ $batch->file_name }}</x-slot:heading>
+            <progress class="w-full" style="accent-color:var(--accent)" max="{{ max($batch->total, 1) }}" value="{{ $batch->row_offset }}"></progress>
+            <p class="mt-2 text-sm">{{ $batch->row_offset }} از {{ $batch->total }} ردیف — لید: {{ $batch->inserted }}، بازگشتی: {{ $batch->returning_leads }}، تکراری: {{ $batch->duplicates }}، نامعتبر: {{ $batch->invalid }}</p>
+            @if ($batch->last_error)
+                <p class="mt-2 text-sm text-danger-600">{{ $batch->last_error }}</p>
+                <x-filament::button wire:click="step" class="mt-2">تلاش دوباره</x-filament::button>
+            @else
+                {{-- re-mounted after every chunk (new key) so chunks run one after another --}}
+                <div wire:key="step-{{ $batch->row_offset }}" wire:init="step"></div>
+            @endif
         </x-filament::section>
-
-        <x-filament::section>
-            <x-slot:heading>Recent import / assignment batches</x-slot:heading>
-            <table style="width:100%; border-collapse:collapse;">
-                <thead>
-                    <tr style="text-align:left;">
-                        <th style="padding:8px;">When</th>
-                        <th style="padding:8px;">File</th>
-                        <th style="padding:8px;">Strategy</th>
-                        <th style="padding:8px;">Leads</th>
-                        <th style="padding:8px;">Distribution</th>
+    @endif
+    <x-filament::section>
+        <x-slot:heading>سوابق ورود فایل</x-slot:heading>
+        <table class="w-full text-sm">
+            <thead>
+                <tr class="border-b text-right dark:border-gray-700">
+                    <th class="px-3 py-2">تاریخ</th>
+                    <th class="px-3 py-2">فایل</th>
+                    <th class="px-3 py-2">منبع</th>
+                    <th class="px-3 py-2">لید</th>
+                    <th class="px-3 py-2">بازگشتی</th>
+                    <th class="px-3 py-2">تکراری</th>
+                    <th class="px-3 py-2">نامعتبر</th>
+                </tr>
+            </thead>
+            <tbody>
+                @forelse ($this->getBatches() as $batch)
+                    <tr class="border-b border-gray-100 dark:border-gray-800">
+                        <td class="px-3 py-2">{{ \App\Support\Jalali::format($batch->created_at, 'Y/m/d H:i') }}</td>
+                        <td class="px-3 py-2">{{ $batch->file_name }}</td>
+                        <td class="px-3 py-2">{{ $batch->source?->name ?? '—' }}</td>
+                        <td class="px-3 py-2">{{ $batch->inserted }}</td>
+                        <td class="px-3 py-2">{{ $batch->returning_leads }}</td>
+                        <td class="px-3 py-2">{{ $batch->duplicates }}</td>
+                        <td class="px-3 py-2">{{ $batch->invalid }}</td>
                     </tr>
-                </thead>
-                <tbody>
-                    @forelse($recentBatches as $batch)
-                        <tr style="border-top:1px solid #e5e7eb;">
-                            <td style="padding:8px;">{{ $batch->created_at?->format('Y-m-d H:i') }}</td>
-                            <td style="padding:8px;">{{ $batch->filename ?? '—' }}</td>
-                            <td style="padding:8px;">{{ $batch->strategy->label() }}</td>
-                            <td style="padding:8px;">{{ $batch->total_leads }}</td>
-                            <td style="padding:8px;">
-                                @if(is_array($batch->distribution) && count($batch->distribution) > 0)
-                                    {{ collect($batch->distribution)->map(fn ($count, $id) => "agent #{$id}: {$count}")->implode(', ') }}
-                                @else
-                                    —
-                                @endif
-                            </td>
-                        </tr>
-                    @empty
-                        <tr style="border-top:1px solid #e5e7eb;">
-                            <td colspan="5" style="padding:12px; color:#6b7280;">No imports yet.</td>
-                        </tr>
-                    @endforelse
-                </tbody>
-            </table>
-        </x-filament::section>
-    </div>
+                @empty
+                    <tr><td class="px-3 py-2 text-gray-500" colspan="7">داده‌ای یافت نشد.</td></tr>
+                @endforelse
+            </tbody>
+        </table>
+    </x-filament::section>
 </x-filament-panels::page>

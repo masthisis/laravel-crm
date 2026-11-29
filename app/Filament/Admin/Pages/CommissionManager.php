@@ -6,9 +6,11 @@ use App\Models\CommissionEarning;
 use App\Models\CommissionPayout;
 use App\Models\Customer;
 use App\Models\User;
+use App\Services\Commission\AgentSalesReport;
 use App\Services\Commission\CommissionSyncService;
 use App\Support\Jalali;
 use App\Support\Persian;
+use Filament\Notifications\Notification;
 use Filament\Pages\Page;
 
 /**
@@ -19,9 +21,7 @@ class CommissionManager extends Page
 {
     protected static ?string $navigationIcon = 'heroicon-o-banknotes';
 
-    protected static ?string $navigationGroup = 'پورسانت';
-
-    protected static ?string $title = 'پورسانت فروش';
+    protected static ?string $title = 'پورسانت';
 
     protected static ?int $navigationSort = 10;
 
@@ -32,6 +32,11 @@ class CommissionManager extends Page
     public array $perAgent = [];
 
     public array $perSource = [];
+
+    /** «جمع کل» of the per-agent and per-source tables. */
+    public array $agentTotal = [];
+
+    public array $sourceTotal = [];
 
     public array $transactions = [];
 
@@ -45,6 +50,11 @@ class CommissionManager extends Page
 
     public string $payout_reference = '';
 
+    public static function canAccess(): bool
+    {
+        return (bool) auth()->user()?->can('commission.manage');
+    }
+
     public function mount(): void
     {
         $this->month = Jalali::monthKey(now());
@@ -53,51 +63,29 @@ class CommissionManager extends Page
 
     public function loadRows(): void
     {
+        // The latest 100 only (totals come from the report queries below).
         $earnings = CommissionEarning::query()
             ->when($this->month !== '', fn ($q) => $q->where('month', $this->month))
-            ->get();
+            ->orderByDesc('paid_at')->limit(100)->get();
+        $names = Customer::query()->whereIn('id', $earnings->pluck('customer_id')->filter()->unique()->values())->pluck('name', 'id');
 
         $paidByAgent = CommissionPayout::query()
             ->when($this->month !== '', fn ($q) => $q->where('month', $this->month))
             ->get()->groupBy('agent_id')
             ->map(static fn ($rows) => (int) $rows->sum('amount'));
 
-        $this->perAgent = $earnings
-            ->groupBy('agent_id')
-            ->map(static function ($rows, $agentId) use ($paidByAgent) {
-                $earned = (int) $rows->where('status', 'ok')->sum('amount');
-
-                return [
-                    'agent' => User::find($agentId)->name ?? '#'.$agentId,
-                    'sales' => $rows->count(),
-                    'earned' => $earned,
-                    'paid' => $paidByAgent[$agentId] ?? 0,
-                    'remaining' => $earned - ($paidByAgent[$agentId] ?? 0),
-                    'review' => $rows->where('status', 'review')->count(),
-                ];
-            })
-            ->sortByDesc('earned')
-            ->values()
-            ->all();
-
-        $this->perSource = $earnings
-            ->groupBy('source_name')
-            ->map(static function ($rows, $source) {
-                return [
-                    'source' => $source === '' ? 'بدون منبع' : $source,
-                    'count' => $rows->count(),
-                    'commission' => (int) $rows->sum('amount'),
-                ];
-            })
-            ->sortByDesc('commission')
-            ->values()
-            ->all();
+        $report = app(AgentSalesReport::class);
+        $this->perAgent = array_map(static fn (array $row) => $row + [
+            'paid' => $paidByAgent[$row['agent_id']] ?? 0,
+            'remaining' => $row['commission'] - ($paidByAgent[$row['agent_id']] ?? 0),
+        ], $report->byAgent($this->month ?: null));
+        $this->perSource = $report->bySource($this->month ?: null);
+        $this->agentTotal = AgentSalesReport::total($this->perAgent) + ['paid' => array_sum(array_column($this->perAgent, 'paid'))];
+        $this->sourceTotal = AgentSalesReport::total($this->perSource);
 
         $this->transactions = $earnings
-            ->sortByDesc('paid_at')
-            ->take(100)
             ->map(static fn (CommissionEarning $e) => [
-                'customer' => Customer::query()->whereKey($e->customer_id)->value('name') ?? 'ناشناس',
+                'customer' => $names[$e->customer_id] ?? 'ناشناس',
                 'code' => $e->discount_code,
                 'source' => $e->source_name ?? '—',
                 'rate' => Persian::toPersian((string) $e->rate).'٪',
@@ -137,7 +125,7 @@ class CommissionManager extends Page
             ->exists();
 
         if ($exists) {
-            $this->dispatch('toast', message: 'برای این کارشناس در این ماه پرداختی ثبت شده است.');
+            Notification::make()->title('برای این کارشناس در این ماه پرداختی ثبت شده است.')->danger()->send();
 
             return;
         }
@@ -162,32 +150,33 @@ class CommissionManager extends Page
     private function validatePayout(): ?array
     {
         if ($this->payout_agent === null || ! User::query()->whereKey($this->payout_agent)->exists()) {
-            $this->dispatch('toast', message: 'کارشناس انتخاب نشده است.');
+            Notification::make()->title('کارشناس انتخاب نشده است.')->danger()->send();
 
             return null;
         }
 
         $amount = Persian::toInt($this->payout_amount);
         if ($amount <= 0) {
-            $this->dispatch('toast', message: 'مبلغ باید بزرگ‌تر از صفر باشد.');
+            Notification::make()->title('مبلغ باید بزرگ‌تر از صفر باشد.')->danger()->send();
 
             return null;
         }
 
-        if (trim($this->payout_paid_on) === '') {
-            $this->dispatch('toast', message: 'تاریخ پرداخت نامعتبر است.');
+        $paidOn = Jalali::parse($this->payout_paid_on);
+        if ($paidOn === null) {
+            Notification::make()->title('تاریخ پرداخت نامعتبر است.')->danger()->send();
 
             return null;
         }
 
-        return ['amount' => $amount, 'paid_on' => $this->payout_paid_on];
+        return ['amount' => $amount, 'paid_on' => $paidOn->toDateString()];
     }
 
     /** Manual sync trigger (09 §2.3): on-page, behind the manager view. */
     public function syncNow(): void
     {
         $result = app(CommissionSyncService::class)->sync();
-        $this->dispatch('toast', message: $result['skipped'] ? 'همگام‌سازی در حال اجراست' : 'تراکنش‌های جدید ثبت شد');
+        Notification::make()->title($result['skipped'] ? 'همگام‌سازی در حال اجراست' : 'تراکنش‌های جدید ثبت شد')->success()->send();
         $this->loadRows();
     }
 }

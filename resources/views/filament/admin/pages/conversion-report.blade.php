@@ -1,39 +1,43 @@
 <x-filament-panels::page>
     <form wire:submit.prevent="calculate" class="grid grid-cols-2 gap-4 md:grid-cols-4">
         <div>
-            <x-filament::label>ارجاع از</x-filament::label>
-            <input type="date" wire:model="referral_from" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
+            <label class="text-sm font-medium text-gray-950 dark:text-white ">ارجاع از</label>
+            <x-jalali-date wire:model="referral_from" class="mt-1 w-full an-input" />
         </div>
         <div>
-            <x-filament::label>ارجاع تا</x-filament::label>
-            <input type="date" wire:model="referral_to" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
+            <label class="text-sm font-medium text-gray-950 dark:text-white ">ارجاع تا</label>
+            <x-jalali-date wire:model="referral_to" class="mt-1 w-full an-input" />
         </div>
         <div>
-            <x-filament::label>خرید از</x-filament::label>
-            <input type="date" wire:model="purchase_from" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
+            <label class="text-sm font-medium text-gray-950 dark:text-white ">خرید از</label>
+            <x-jalali-date wire:model="purchase_from" class="mt-1 w-full an-input" />
         </div>
         <div>
-            <x-filament::label>خرید تا</x-filament::label>
-            <input type="date" wire:model="purchase_to" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
+            <label class="text-sm font-medium text-gray-950 dark:text-white ">خرید تا</label>
+            <x-jalali-date wire:model="purchase_to" class="mt-1 w-full an-input" />
         </div>
         <div>
-            <x-filament::label>تعریف خرید</x-filament::label>
-            <select wire:model="purchase_kind" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
+            <label class="text-sm font-medium text-gray-950 dark:text-white ">تعریف خرید</label>
+            <select wire:model="purchase_kind" class="mt-1 w-full an-input">
                 <option value="order">سفارش پرداخت‌شده</option>
                 <option value="subscription">اشتراک اپلیکیشن</option>
             </select>
         </div>
         <div>
-            <x-filament::label>نما</x-filament::label>
-            <select wire:model="report_view" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
+            <label class="text-sm font-medium text-gray-950 dark:text-white ">نما</label>
+            <select wire:model="report_view" class="mt-1 w-full an-input">
                 <option value="history">سابقه ارجاع</option>
                 <option value="owner">مسئول هنگام خرید</option>
             </select>
         </div>
         <div>
-            <x-filament::label>گروه‌بندی</x-filament::label>
-            <select wire:model="grouping" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
+            <label class="text-sm font-medium text-gray-950 dark:text-white ">گروه‌بندی</label>
+            <select wire:model="grouping" class="mt-1 w-full an-input">
                 <option value="agent">به تفکیک کارشناس</option>
+                <option value="source">به تفکیک منبع لید</option>
+                @if ($this->operatorId() === null)
+                    <option value="source_agent">به تفکیک منبع لید و کارشناس</option>
+                @endif
                 <option value="weekly">هفتگی</option>
                 <option value="monthly">ماهانه (شمسی)</option>
             </select>
@@ -45,32 +49,48 @@
 
     @if ($calculated)
         <div class="mt-6 overflow-x-auto">
-            <table class="w-full text-sm">
-                <thead>
-                    <tr class="border-b border-gray-200 text-right dark:border-gray-700">
-                        <th class="px-3 py-2">دوره / کارشناس</th>
-                        <th class="px-3 py-2">لیدهای ارجاع‌شده</th>
-                        <th class="px-3 py-2">تبدیل‌شده</th>
-                        <th class="px-3 py-2">خریداران</th>
-                        <th class="px-3 py-2">نرخ تبدیل</th>
-                        <th class="px-3 py-2">اشتراک</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @forelse ($rows as $row)
-                        <tr class="border-b border-gray-100 dark:border-gray-800">
-                            <td class="px-3 py-2">{{ $row['label'] }}</td>
-                            <td class="px-3 py-2">{{ $row['referred'] }}</td>
-                            <td class="px-3 py-2">{{ $row['converted'] }}</td>
-                            <td class="px-3 py-2">{{ $row['buyers'] }}</td>
-                            <td class="px-3 py-2">{{ $row['rate'] }}٪</td>
-                            <td class="px-3 py-2">{{ $row['subscriptions'] }}</td>
+            @if (count($rows) === 0)
+                <p class="crm-empty">داده‌ای یافت نشد.</p>
+            @else
+                <table class="crm-table">
+                    <thead>
+                        <tr>
+                            <th>{{ match ($grouping) { 'agent' => 'کارشناس', 'source' => 'منبع لید', 'source_agent' => 'منبع لید / کارشناس', default => 'دوره' } }}</th>
+                            <th>لیدهای ارجاع‌شده</th>
+                            <th>تبدیل‌شده</th>
+                            <th>خریداران</th>
+                            <th>نرخ تبدیل</th>
                         </tr>
-                    @empty
-                        <tr><td colspan="6" class="px-3 py-4 text-center text-gray-500">داده‌ای برای این بازه پیدا نشد</td></tr>
-                    @endforelse
-                </tbody>
-            </table>
+                    </thead>
+                    <tbody>
+                        @foreach ($rows as $row)
+                            <tr>
+                                <td>
+                                    @if ($row['color'] ?? null)
+                                        <span style="display:inline-block;width:.6rem;height:.6rem;border-radius:9999px;margin-inline-end:.5rem;background:{{ $row['color'] }}"></span>
+                                    @endif
+                                    {{ $row['label'] }}
+                                </td>
+                                <td>{{ $row['referred'] }}</td>
+                                <td>{{ $row['converted'] }}</td>
+                                <td>{{ $row['buyers'] }}</td>
+                                <td>{{ $row['rate'] }}٪</td>
+                            </tr>
+                        @endforeach
+                        @php
+                            $totalReferred = array_sum(array_column($rows, 'referred'));
+                            $totalConverted = array_sum(array_column($rows, 'converted'));
+                        @endphp
+                        <tr>
+                            <td class="font-semibold">جمع کل</td>
+                            <td class="font-semibold">{{ $totalReferred }}</td>
+                            <td class="font-semibold">{{ $totalConverted }}</td>
+                            <td class="font-semibold">{{ array_sum(array_column($rows, 'buyers')) }}</td>
+                            <td class="font-semibold">{{ $totalReferred > 0 ? round($totalConverted / $totalReferred * 100, 1) : 0 }}٪</td>
+                        </tr>
+                    </tbody>
+                </table>
+            @endif
         </div>
     @endif
 </x-filament-panels::page>

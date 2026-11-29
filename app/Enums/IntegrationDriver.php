@@ -14,10 +14,10 @@ enum IntegrationDriver: string implements HasLabel
     public function getLabel(): string
     {
         return match ($this) {
-            self::Webhook => 'Webhook (POST /api/leads)',
-            self::FormEmbed => 'Embedded form',
-            self::DatabaseSync => 'External DB sync',
-            self::Manual => 'Manual',
+            self::Webhook => 'وب‌هوک (POST /api/leads)',
+            self::FormEmbed => 'فرم تعبیه‌شده',
+            self::DatabaseSync => 'همگام‌سازی پایگاه‌داده بیرونی',
+            self::Manual => 'دستی',
         };
     }
 }

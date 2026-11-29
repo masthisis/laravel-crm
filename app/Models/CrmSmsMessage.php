@@ -10,8 +10,14 @@ class CrmSmsMessage extends Model
 {
     protected $fillable = [
         'phone', 'operator_id', 'referral_id', 'template', 'body', 'parts',
-        'status', 'provider_reference',
+        'status', 'provider_reference', 'lead_contact_id', 'sms_template_id', 'provider_template_id',
+        'variables', 'provider_status', 'error', 'sent_at',
     ];
+
+    protected function casts(): array
+    {
+        return ['variables' => 'array', 'sent_at' => 'datetime'];
+    }
 
     /** @return BelongsTo<User, $this> */
     public function operator(): BelongsTo

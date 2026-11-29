@@ -2,10 +2,13 @@
 
 use App\Http\Controllers\Api\EventIngestController;
 use App\Models\CrmCallLog;
+use App\Models\CrmEventReceipt;
 use App\Models\CrmInvoice;
 use App\Models\Customer;
 use App\Models\LeadContact;
 use App\Models\LeadEntry;
+use App\Services\Intake\EventIntakeService;
+use App\Services\Leads\LeadCaptureService;
 use Database\Seeders\LeadServiceSourceSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Str;
@@ -176,4 +179,32 @@ it('links account.created events to the lead contact', function () {
     postSigned($this, envelope('account.verified', 'users', 44, ['user_id' => 44]));
 
     expect($customer->fresh()->account_status)->toBe('verified');
+});
+
+it('clips free-text referrer and discount fields instead of failing the row', function () {
+    $sentence = str_repeat('کد معرف ۱۴۰ رو هم وارد کنید ', 10);
+
+    postSigned($this, envelope('invoice.created', 'orders', 3002, [
+        'invoice_id' => 3002,
+        'phone' => '9121234568',
+        'total' => '7900000',
+        'discount' => $sentence,
+        'reagent_code' => $sentence,
+        'status' => 1,
+    ]))->assertStatus(202);
+
+    $invoice = CrmInvoice::query()->where('legacy_id', 3002)->firstOrFail();
+    expect(mb_strlen($invoice->reagent_code))->toBe(100)
+        ->and(mb_strlen($invoice->discount))->toBe(100);
+});
+
+it('keeps no receipt when the work fails, so the retry is processed', function () {
+    $event = envelope('lead.captured', 'starttraining', 31, ['phone' => '09121234567', 'name' => 'Ali']);
+    $this->mock(LeadCaptureService::class)->shouldReceive('capture')->once()->andThrow(new RuntimeException('db down'));
+
+    expect(fn () => app(EventIntakeService::class)->accept($event))->toThrow(RuntimeException::class)
+        ->and(CrmEventReceipt::query()->where('event_id', $event['event_id'])->exists())->toBeFalse();
+
+    $this->forgetMock(LeadCaptureService::class);
+    expect(app(EventIntakeService::class)->accept($event)['result'])->toBe('captured');
 });

@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\CrmInvoice;
 use App\Models\CrmReferral;
 use App\Models\Customer;
 use App\Models\LeadContact;
@@ -7,7 +8,6 @@ use App\Models\LeadEntry;
 use App\Models\LeadEvent;
 use App\Models\LeadReferralContext;
 use App\Models\LeadSource;
-use App\Models\Order;
 use App\Models\User;
 use App\Services\Leads\ConversionReportService;
 use App\Services\Leads\EngagementService;
@@ -33,10 +33,12 @@ beforeEach(function () {
     $this->engagement = $this->engagement ?? app(EngagementService::class);
 
     $this->admin = User::factory()->create(['name' => 'Admin']);
-    $this->admin->assignRole(Roles::SUPER_ADMIN);
+    $this->admin->assignRole(Roles::SALES_MANAGER);
 
     $this->agent107 = User::factory()->create(['name' => 'Agent 107', 'exten' => '107']);
     $this->agent109 = User::factory()->create(['name' => 'Agent 109', 'exten' => '109']);
+    $this->agent107->assignRole(Roles::SALES_AGENT);
+    $this->agent109->assignRole(Roles::SUPPORT_AGENT);
 });
 
 function captureEntry(LeadCaptureService $capture, string $sourceSlug, string $phone, string $name, ?string $ref = null): LeadEntry
@@ -52,14 +54,12 @@ function captureEntry(LeadCaptureService $capture, string $sourceSlug, string $p
 
 it('refuses ineligible operators', function () {
     $source = LeadSource::query()->where('slug', 'starttraining')->first();
-    dump(['source' => $source?->slug, 'count' => LeadSource::count()]);
     $entry = captureEntry($this->capture, 'starttraining', '9121234567', 'Ali');
-    dump(['entry' => $entry->id, 'source' => $source?->id]);
 
     $inactive = User::factory()->create(['exten' => '111', 'is_active' => false]);
 
     $this->referrals->assign($source, [$entry->id], [$inactive->id]);
-})->throws(RuntimeException::class, 'No eligible operators');
+})->throws(RuntimeException::class, 'هیچ اپراتور واجد شرایطی');
 
 it('asks for confirmation within the 30-day window, then assigns with force', function () {
     $source = LeadSource::query()->where('slug', 'starttraining')->first();
@@ -107,6 +107,47 @@ it('distributes round robin in the chosen operator order', function () {
     expect($result['by_operator'])->toBe(['107' => 2, '109' => 1]);
 });
 
+it('rotates in the order the operators were chosen, not their database order', function () {
+    $source = LeadSource::query()->where('slug', 'starttraining')->first();
+    $entries = [];
+    foreach (['9121111111', '9122222222', '9123333333'] as $phone) {
+        $entries[] = captureEntry($this->capture, 'starttraining', $phone, 'L', 'ord-'.$phone)->id;
+    }
+
+    // 109 was created after 107 but is chosen first: it gets leads 1 and 3.
+    $result = $this->referrals->assign($source, $entries, [$this->agent109->id, $this->agent107->id], 'round_robin', null, true);
+
+    expect($result['by_operator'])->toBe(['109' => 2, '107' => 1]);
+});
+
+it('keeps one round-robin rotation across sources in a bulk referral', function () {
+    // One lead in each of three sources: the old per-source restart gave all three to the first agent.
+    $entries = [
+        captureEntry($this->capture, 'starttraining', '9121111111', 'A')->id,
+        captureEntry($this->capture, 'requestcall', '9122222222', 'B')->id,
+        captureEntry($this->capture, 'consult_users', '9123333333', 'C')->id,
+    ];
+
+    $result = $this->referrals->assignMany($entries, [$this->agent107->id, $this->agent109->id], force: true);
+
+    expect($result['assigned'])->toBe(3)
+        ->and(CrmReferral::query()->where('reagent_code', '107')->count())->toBe(2)
+        ->and(CrmReferral::query()->where('reagent_code', '109')->count())->toBe(1);
+});
+
+it('reports every lead a duplicate held back in a bulk referral', function () {
+    $first = captureEntry($this->capture, 'starttraining', '9121111111', 'A');
+    $this->referrals->assign(LeadSource::query()->where('slug', 'starttraining')->first(), [$first->id], [$this->agent107->id], force: true);
+
+    $again = captureEntry($this->capture, 'starttraining', '9121111111', 'A', 'again')->id;
+    $fresh = captureEntry($this->capture, 'starttraining', '9124444444', 'D')->id;
+
+    $result = $this->referrals->assignMany([$again, $fresh], [$this->agent109->id]);
+
+    // 05 §5 step 4: the source asks for confirmation as a whole, so the fresh lead is not referred either.
+    expect($result)->toMatchArray(['assigned' => 0, 'duplicates' => 1, 'skipped' => 2]);
+});
+
 it('resolves the lead type from the source map', function () {
     $source = LeadSource::query()->where('slug', 'lead_from_admin')->first();
     $entry = $this->capture->capture('lead_from_admin', [
@@ -152,7 +193,7 @@ it('records the reject event and closes the referral with ownership enforced', f
 
     // Another operator cannot close it (11 #5 fix).
     $this->referrals->reject($referral, '62,63,64', 'عدم پاسخگویی', $this->agent109);
-})->throws(RuntimeException::class, 'not assigned to you');
+})->throws(RuntimeException::class, 'به شما اختصاص داده نشده');
 
 it('closes the referral as عدم خرید with course and reason', function () {
     $source = LeadSource::query()->where('slug', 'starttraining')->first();
@@ -187,6 +228,7 @@ it('builds the conversion report for both views', function () {
     $entryA = captureEntry($this->capture, 'starttraining', '9121111111', 'A', 'conv-a');
     $this->referrals->assign($source, [$entryA->id], [$this->agent107->id], 'single', null, true, $this->admin->id);
 
+    Customer::query()->create(['name' => 'filler', 'phone' => '9350000000']); // shifts customer ids away from contact ids
     $buyerA = Customer::query()->create(['name' => 'A', 'phone' => '9121111111']);
 
     // Contact B: referred to 107 then 109, bought — owner view credits 109.
@@ -197,13 +239,12 @@ it('builds the conversion report for both views', function () {
 
     $buyerB = Customer::query()->create(['name' => 'B', 'phone' => '9122222222']);
 
-    // Purchases.
-    Order::query()->create([
-        'customer_id' => $buyerA->id, 'amount' => 100, 'sold_at' => now(),
-    ]);
-    Order::query()->create([
-        'customer_id' => $buyerB->id, 'amount' => 100, 'sold_at' => now(),
-    ]);
+    // The contacts' accounts, and their paid invoices (ids unlike the contact ids on purpose).
+    LeadContact::query()->where('phone', '9121111111')->update(['customer_id' => $buyerA->id]);
+    LeadContact::query()->where('phone', '9122222222')->update(['customer_id' => $buyerB->id]);
+    foreach ([$buyerA, $buyerB] as $i => $buyer) {
+        CrmInvoice::query()->create(['legacy_id' => 900 + $i, 'customer_id' => $buyer->id, 'phone' => $buyer->phone, 'total' => 100, 'status' => CrmInvoice::STATUS_PAID, 'invoice_date' => now(), 'paid_at' => now()]);
+    }
 
     $range = ['from' => now()->subDays(7)->startOfDay(), 'to' => now()->endOfDay()];
     $purchaseRange = ['from' => now()->subDays(7)->startOfDay(), 'to' => now()->endOfDay()];

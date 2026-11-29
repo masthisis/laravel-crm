@@ -1,6 +1,7 @@
 <?php
 
 use App\Events\IncomingCall;
+use App\Filament\Agent\Pages\CustomerFile;
 use App\Models\CrmCallLog;
 use App\Models\CrmNote;
 use App\Models\CrmOncall;
@@ -13,8 +14,10 @@ use App\Services\Phone\WorkspaceService;
 use App\Support\Roles;
 use Database\Seeders\CrmLookupSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
+use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Event;
+use Livewire\Livewire;
 
 uses(RefreshDatabase::class);
 
@@ -29,7 +32,7 @@ beforeEach(function () {
     ]);
 
     $this->operator = User::factory()->create(['name' => 'Agent 107', 'exten' => '107']);
-    $this->operator->assignRole(Roles::SALES_STAFF);
+    $this->operator->assignRole(Roles::SALES_AGENT);
 });
 
 it('authenticates PBX call events with the shared secret', function () {
@@ -120,14 +123,6 @@ it('computes SMS part counts per the spec rule', function () {
         ->and(CrmSmsMessage::partsFor(str_repeat('a', 161)))->toBe(2);
 });
 
-it('logs SMS messages even without a provider', function () {
-    $message = app(WorkspaceService::class)->sendSms('9121234567', 'سلام از تیم آرم', $this->operator);
-
-    expect($message->status)->toBe('logged') // never pretends to be sent
-        ->and($message->parts)->toBe(1)
-        ->and(CrmSmsMessage::query()->count())->toBe(1);
-});
-
 it('exposes the desktop lookup API through a token, not query credentials', function () {
     $customer = Customer::query()->create(['name' => 'Ali', 'phone' => '9121234567']);
 
@@ -142,27 +137,29 @@ it('exposes the desktop lookup API through a token, not query credentials', func
         ->assertJsonPath('user_id', $customer->id);
 });
 
-it('registers an unknown number and redirects known ones', function () {
+it('sends the old register address to the customer file, known or not', function () {
     $this->actingAs($this->operator);
 
-    // Unknown → page renders.
-    $this->get('/agent/register/09121234567')->assertOk();
+    $this->get('/agent/register/09121234567')->assertRedirect(CustomerFile::getUrl(['phone' => '9121234567'], panel: 'agent'));
 
-    // Known → redirect to the customer file.
     Customer::query()->create(['name' => 'Ali', 'phone' => '9121234567']);
-    $this->get('/agent/register/09121234567')->assertRedirect('/agent/customers/'.Customer::first()->id);
+    $this->get('/agent/register/09121234567')->assertRedirect(CustomerFile::getUrl(['user' => Customer::first()->id], panel: 'agent'));
+});
 
-    // POST creates the CRM account with provenance flags.
-    $this->post('/agent/register/09129876543', [
-        'name' => 'Sara',
-        'phone2' => '۰۹۱۲۱۱۱۲۲۳۳',
-        'address' => 'Tehran',
-    ])->assertRedirect();
+it('lets an agent register, note and remind an unknown number from its customer file', function () {
+    Filament::setCurrentPanel(Filament::getPanel('agent'));
+    $this->actingAs($this->operator);
+
+    Livewire::test(CustomerFile::class, ['phone' => '9129876543'])
+        ->callAction('addNote', ['subject' => 'اولین تماس', 'content' => 'علاقه‌مند به اپلیکیشن'])
+        ->assertHasNoActionErrors()
+        ->callAction('register', ['name' => 'Sara', 'phone2' => '۰۹۱۲۱۱۱۲۲۳۳', 'address' => 'Tehran'])
+        ->assertHasNoActionErrors();
 
     $customer = Customer::query()->where('phone', '9129876543')->firstOrFail();
-    expect($customer->is_crm_created)->toBeTrue()
+    expect($customer->name)->toBe('Sara')
+        ->and($customer->phone2)->toBe('9121112233')
+        ->and($customer->is_crm_created)->toBeTrue()
         ->and($customer->created_by_operator_id)->toBe($this->operator->id)
-        ->and($customer->phone2)->toBe('9121112233');
-
-    expect(CustomerAdminLog::query()->where('customer_id', $customer->id)->where('action', 'register')->exists())->toBeTrue();
+        ->and(CustomerAdminLog::query()->where('customer_id', $customer->id)->where('action', 'register')->count())->toBe(1);
 });

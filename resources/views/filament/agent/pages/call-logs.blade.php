@@ -1,20 +1,20 @@
 <x-filament-panels::page>
-    <div class="flex flex-wrap gap-1">
+    <div class="an-seg">
         @foreach (['incoming' => 'دریافتی', 'outgoing' => 'برقرار شده', 'missed' => 'بی‌پاسخ', 'all' => 'همه'] as $key => $label)
             <button wire:click="$set('tab', '{{ $key }}')"
-                    class="rounded px-3 py-1.5 text-sm {{ $tab === $key ? 'bg-primary-600 text-white' : 'bg-gray-100 dark:bg-gray-800' }}">
+                    @class(['is-on' => $tab === $key])>
                 {{ $label }}
             </button>
         @endforeach
     </div>
 
     <div class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-4">
-        <input type="date" wire:model.live.debounce.500ms="date_start" wire:change="loadRows" class="w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
-        <input type="date" wire:model.live.debounce.500ms="date_end" wire:change="loadRows" class="w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
-        <input type="text" wire:model.live.debounce.500ms="phone" wire:change="loadRows" placeholder="جستجوی شماره" dir="ltr" class="w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
+        <x-jalali-date wire:model.live="date_start" wire:change="loadRows" class="w-full an-input" />
+        <x-jalali-date wire:model.live="date_end" wire:change="loadRows" class="w-full an-input" />
+        <input type="text" wire:model.live.debounce.500ms="phone" wire:change="loadRows" placeholder="جستجوی شماره" dir="ltr" class="w-full an-input">
     </div>
 
-    <div class="mt-6 overflow-x-auto">
+    <div class="an-panel mt-6 overflow-x-auto">
         <table class="w-full text-sm">
             <thead>
             <tr class="border-b border-gray-200 text-right dark:border-gray-700">

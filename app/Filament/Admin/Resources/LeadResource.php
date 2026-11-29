@@ -2,285 +2,189 @@
 
 namespace App\Filament\Admin\Resources;
 
-use App\Enums\LeadStatus;
+use App\Filament\Admin\Pages\CustomerFile;
 use App\Filament\Admin\Resources\LeadResource\Pages;
-use App\Models\Lead;
+use App\Models\CrmCodeList;
+use App\Models\LeadEntry;
 use App\Models\LeadSource;
-use App\Models\Product;
 use App\Models\User;
-use App\Services\CommissionService;
-use App\Services\LeadAssignmentService;
+use App\Models\UtmLink;
+use App\Services\Leads\ReferralService;
+use App\Support\Jalali;
+use App\Support\Persian;
 use Filament\Forms;
-use Filament\Forms\Form;
-use Filament\Infolists\Components\Grid;
-use Filament\Infolists\Components\RepeatableEntry;
-use Filament\Infolists\Components\Section;
-use Filament\Infolists\Components\TextEntry;
-use Filament\Infolists\Infolist;
 use Filament\Notifications\Notification;
 use Filament\Resources\Resource;
+use Filament\Support\Colors\Color;
 use Filament\Tables;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
+use RuntimeException;
 
+/**
+ * The lead list (spec 05 §2): every entry from the sources the CRM
+ * collects (adapters, file imports, «لید جدید»), with only the filters
+ * the managers act on, and ارجاع to agents (05 §5). Advanced user
+ * filtering is not here on purpose: leads come from sources, not from
+ * querying users.
+ */
 class LeadResource extends Resource
 {
-    protected static ?string $model = Lead::class;
+    protected static ?string $model = LeadEntry::class;
+
+    protected static ?string $modelLabel = 'لید';
+
+    protected static ?string $pluralModelLabel = 'لیدها';
 
     protected static ?string $navigationIcon = 'heroicon-o-user-group';
 
-    protected static ?string $navigationGroup = 'Leads';
-
     protected static ?int $navigationSort = 1;
 
-    public static function getNavigationBadge(): ?string
+    public static function canViewAny(): bool
     {
-        $unassigned = Lead::query()->open()->whereNull('assigned_agent_id')->count();
-
-        return $unassigned > 0 ? (string) $unassigned : null;
+        return (bool) auth()->user()?->can('leads.view_all');
     }
 
-    public static function getNavigationBadgeColor(): ?string
+    public static function canCreate(): bool
     {
-        return 'warning';
+        return false; // «لید جدید» is a header action into an existing source
     }
 
-    public static function form(Form $form): Form
+    public static function canView(Model $record): bool
     {
-        return $form
-            ->schema([
-                Forms\Components\Section::make('Contact')
-                    ->schema([
-                        Forms\Components\TextInput::make('name')->required()->maxLength(255),
-                        Forms\Components\TextInput::make('email')->email()->maxLength(255),
-                        Forms\Components\TextInput::make('phone')->tel()->maxLength(32),
-                        Forms\Components\Textarea::make('notes')->columnSpanFull(),
-                    ])
-                    ->columns(3),
+        return static::canViewAny();
+    }
 
-                Forms\Components\Section::make('Source & deal')
-                    ->schema([
-                        Forms\Components\Select::make('source_id')
-                            ->relationship('source', 'name')
-                            ->searchable()->preload()->required()
-                            ->label('Original source'),
-                        Forms\Components\Select::make('re_engaged_source_id')
-                            ->relationship('reEngagedSource', 'name')
-                            ->searchable()->preload()
-                            ->label('Re-engagement source')
-                            ->helperText('Set when an old lead comes back through another channel.'),
-                        Forms\Components\Select::make('sold_source_id')
-                            ->relationship('soldSource', 'name')
-                            ->searchable()->preload()
-                            ->label('Closing (sold) source'),
-                        Forms\Components\Select::make('status')
-                            ->options(LeadStatus::class)
-                            ->default(LeadStatus::New->value),
-                        Forms\Components\TextInput::make('estimated_value')->numeric()->prefix(config('crm.currency', 'USD')),
-                        Forms\Components\TextInput::make('sold_amount')->numeric()->prefix(config('crm.currency', 'USD')),
-                    ])
-                    ->columns(3),
+    public static function getEloquentQuery(): Builder
+    {
+        return parent::getEloquentQuery()->whereNotNull('contact_id')->with(['source', 'contact.ownerOperator']);
+    }
 
-                Forms\Components\Section::make('Assignment & customer')
-                    ->schema([
-                        Forms\Components\Select::make('assigned_agent_id')
-                            ->relationship('agent', 'name', modifyQueryUsing: fn (Builder $query) => $query->activeAgents())
-                            ->searchable()->preload()
-                            ->label('Assigned agent'),
-                        Forms\Components\Select::make('customer_id')
-                            ->relationship('customer', 'name')
-                            ->searchable()->preload(),
-                    ])
-                    ->columns(2),
-            ]);
+    /** 05 §2: open = no owner, or the entry arrived after the owner was assigned. */
+    public static function scopeOpen(Builder $query): Builder
+    {
+        return $query->whereHas('contact', fn (Builder $q) => $q->whereNull('owner_operator_id')
+            ->orWhereColumn('lead_contacts.owner_assigned_at', '<', 'lead_entries.captured_at'));
+    }
+
+    /** @param  list<int|string>  $values */
+    private static function whereFacet(Builder $query, string $field, array $values): Builder
+    {
+        return $query->whereHas('facets', fn (Builder $f) => $f->where('field', $field)->whereIn('value', array_map('strval', $values)));
     }
 
     public static function table(Table $table): Table
     {
         return $table
+            ->defaultSort('captured_at', 'desc')
             ->columns([
-                Tables\Columns\TextColumn::make('name')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('phone')->searchable(),
-                Tables\Columns\TextColumn::make('source.name')
-                    ->label('Source')
-                    ->badge()
-                    ->color(fn (Lead $record) => $record->source->color ?? 'gray')
-                    ->sortable(),
-                Tables\Columns\TextColumn::make('status')->badge(),
-                Tables\Columns\TextColumn::make('reEngagedSource.name')
-                    ->label('Re-engaged via')
-                    ->badge()->color('purple')
-                    ->toggleable(),
-                Tables\Columns\TextColumn::make('agent.name')->label('Agent')->toggleable(),
-                Tables\Columns\TextColumn::make('estimated_value')
-                    ->money(config('crm.currency', 'USD'))->toggleable(),
-                Tables\Columns\TextColumn::make('sold_amount')
-                    ->money(config('crm.currency', 'USD'))->toggleable(),
-                Tables\Columns\TextColumn::make('created_at')->dateTime()->sortable()->toggleable(),
+                Tables\Columns\TextColumn::make('name')->label('نام')->placeholder('—')
+                    ->searchable(query: fn (Builder $query, string $search) => $query->where('name', 'like', "%{$search}%")
+                        ->orWhereHas('contact', fn (Builder $c) => $c->where('phone', 'like', ltrim(Persian::digits($search) ?? '', '0').'%'))),
+                Tables\Columns\TextColumn::make('contact.phone')->label('موبایل'),
+                Tables\Columns\TextColumn::make('source.name')->label('منبع لید')->badge()
+                    ->color(fn (LeadEntry $r) => Color::hex($r->source?->color ?? '#64748B')),
+                Tables\Columns\TextColumn::make('captured_at')->label('تاریخ ثبت')->sortable()
+                    ->formatStateUsing(fn ($state) => Jalali::format($state, 'Y/m/d H:i')),
+                Tables\Columns\TextColumn::make('contact.ownerOperator.name')->label('کارشناس')->placeholder('ارجاع نشده')
+                    ->description(fn (LeadEntry $r) => $r->contact?->owner_assigned_at ? Jalali::format($r->contact->owner_assigned_at) : null),
+                Tables\Columns\TextColumn::make('contact.last_purchase_at')->label('آخرین خرید')->placeholder('خرید نکرده')
+                    ->formatStateUsing(fn ($state) => Jalali::format($state))
+                    ->description(fn (LeadEntry $r) => implode('، ', (array) ($r->contact?->last_purchase_items ?? [])) ?: null),
             ])
             ->filters([
-                Tables\Filters\SelectFilter::make('status')->options(LeadStatus::class)->multiple(),
-                Tables\Filters\SelectFilter::make('source')->relationship('source', 'name')->searchable(),
-                Tables\Filters\SelectFilter::make('agent')->relationship('agent', 'name')->searchable(),
-                Tables\Filters\TernaryFilter::make('assigned')
-                    ->label('Assigned to an agent')
-                    ->nullable()
-                    ->falseLabel('Lead pool (unassigned)')
-                    ->trueLabel('Assigned'),
-                Tables\Filters\Filter::make('stale')
-                    ->label('Stale (open, no activity)')
-                    ->query(fn ($query) => $query->stale()),
-                Tables\Filters\Filter::make('today')
-                    ->label('Arrived today')
-                    ->query(fn ($query) => $query->whereDate('created_at', today())),
+                Tables\Filters\SelectFilter::make('source_id')->label('منبع لید')
+                    ->options(fn () => LeadSource::query()->where('driver', LeadSource::DRIVER_STORED)->orderBy('sort')->pluck('name', 'id')),
+                Tables\Filters\SelectFilter::make('utm_link')->label('لینک UTM')->multiple()->searchable()
+                    ->options(fn () => UtmLink::query()->orderByDesc('legacy_id')->pluck('display_name', 'legacy_id')->map(fn ($name, $id) => $name ?: 'لینک #'.$id))
+                    ->query(fn (Builder $query, array $data) => $query->when($data['values'] ?? [], fn ($q, $ids) => self::whereFacet($q, 'link_id', $ids))),
+                Tables\Filters\SelectFilter::make('identification_type')->label('نوع شناسایی')
+                    ->options(fn () => CrmCodeList::labels('utm_identification'))
+                    ->query(fn (Builder $query, array $data) => $query->when($data['value'] ?? null, fn ($q, $type) => self::whereFacet($q, 'identification_type', [$type]))),
+                Tables\Filters\Filter::make('captured')->label('تاریخ ثبت')
+                    ->form([
+                        Forms\Components\DatePicker::make('from')->label('از تاریخ'),
+                        Forms\Components\DatePicker::make('until')->label('تا تاریخ'),
+                    ])
+                    ->query(fn (Builder $query, array $data) => $query
+                        ->when($data['from'] ?? null, fn ($q, $d) => $q->where('captured_at', '>=', $d))
+                        ->when($data['until'] ?? null, fn ($q, $d) => $q->where('captured_at', '<', Carbon::parse($d)->addDay()))),
+                Tables\Filters\SelectFilter::make('owner')->label('کارشناس')
+                    ->options(fn () => ['none' => 'ارجاع نشده'] + User::query()->eligibleOperators()->pluck('name', 'id')->all())
+                    ->query(fn (Builder $query, array $data) => match ($data['value'] ?? null) {
+                        null, '' => $query,
+                        'none' => $query->whereHas('contact', fn ($c) => $c->whereNull('owner_operator_id')),
+                        default => $query->whereHas('contact', fn ($c) => $c->where('owner_operator_id', (int) $data['value'])),
+                    }),
+                Tables\Filters\Filter::make('open')->label('ارجاع نشده')->toggle()->default()
+                    ->query(fn (Builder $query) => self::scopeOpen($query)),
+                Tables\Filters\TernaryFilter::make('purchased')->label('خرید')
+                    ->trueLabel('خرید کرده')->falseLabel('خرید نکرده')
+                    ->queries(
+                        true: fn (Builder $query) => $query->whereHas('contact', fn ($c) => $c->where('paid_orders_count', '>', 0)),
+                        false: fn (Builder $query) => $query->whereHas('contact', fn ($c) => $c->where('paid_orders_count', 0)),
+                    ),
             ])
             ->actions([
-                Tables\Actions\Action::make('markWon')
-                    ->label('Mark won')
-                    ->icon('heroicon-m-trophy')
-                    ->color('success')
-                    ->visible(fn (Lead $record) => $record->status !== LeadStatus::Won)
-                    ->form([
-                        Forms\Components\Select::make('sold_source_id')
-                            ->label('Closing source')
-                            ->options(LeadSource::orderBy('name')->pluck('name', 'id'))
-                            ->default(fn (Lead $record) => $record->sold_source_id ?? $record->source_id)
-                            ->required(),
-                        Forms\Components\TextInput::make('sold_amount')
-                            ->numeric()->required()
-                            ->default(fn (Lead $record) => $record->estimated_value)
-                            ->prefix(config('crm.currency', 'USD')),
-                        Forms\Components\Select::make('product_id')
-                            ->label('Product (optional)')
-                            ->options(fn () => Product::query()->where('is_active', true)->orderBy('name')->pluck('name', 'id'))
-                            ->searchable()
-                            ->helperText('Creates the order (and a subscription for recurring products) on the customer record.'),
-                        Forms\Components\TextInput::make('quantity')
-                            ->numeric()->default(1)->minValue(1)->maxValue(100),
-                    ])
-                    ->action(function (Lead $record, array $data) {
-                        $commission = app(CommissionService::class)->recordSale(
-                            $record,
-                            (float) $data['sold_amount'],
-                            (int) $data['sold_source_id'],
-                            $data['product_id'] !== null ? (int) $data['product_id'] : null,
-                            (int) ($data['quantity'] ?? 1),
-                        );
-
-                        $title = match (true) {
-                            $commission !== null => 'Lead marked as won — commission '.number_format((float) $commission->amount, 2).' '.config('crm.currency', 'USD'),
-                            $record->assigned_agent_id === null => 'Sale recorded — no agent assigned, so no commission was attributed. Assign an agent first to pay this sale.',
-                            default => 'Lead marked as won — no commission rule matched, create one under Commission rules.',
-                        };
-
-                        Notification::make()->title($title)->success()->send();
-                    }),
-                Tables\Actions\ViewAction::make(),
-                Tables\Actions\EditAction::make(),
-                Tables\Actions\DeleteAction::make(),
+                Tables\Actions\Action::make('file')->label('پرونده مشتری')->icon('heroicon-m-identification')
+                    ->url(fn (LeadEntry $r) => CustomerFile::getUrl(['phone' => $r->contact?->phone])),
             ])
             ->bulkActions([
-                Tables\Actions\BulkActionGroup::make([
-                    Tables\Actions\BulkAction::make('assign')
-                        ->label('Assign to agent')
-                        ->icon('heroicon-m-user-plus')
-                        ->form([
-                            Forms\Components\Select::make('agent_id')
-                                ->label('Agent')
-                                ->options(fn () => User::activeAgents()->pluck('name', 'id'))
-                                ->searchable()->required(),
-                        ])
-                        ->action(function (Collection $records, array $data) {
-                            $agent = User::findOrFail($data['agent_id']);
-                            app(LeadAssignmentService::class)->assignAll($records, $agent);
-
-                            Notification::make()
-                                ->title("Assigned {$records->count()} lead(s) to {$agent->name}.")
-                                ->success()->send();
-                        })
-                        ->deselectRecordsAfterCompletion(),
-                    Tables\Actions\BulkAction::make('distribute')
-                        ->label('Distribute evenly')
-                        ->icon('heroicon-m-arrows-right-left')
-                        ->form([
-                            Forms\Components\Select::make('agents')
-                                ->label('Agents')
-                                ->options(fn () => User::activeAgents()->pluck('name', 'id'))
-                                ->multiple()->searchable()->required()
-                                ->helperText('Leads are spread evenly across the selected agents, balancing their current workload.'),
-                        ])
-                        ->action(function (Collection $records, array $data) {
-                            app(LeadAssignmentService::class)->distribute($records, $data['agents']);
-
-                            Notification::make()
-                                ->title("Distributed {$records->count()} lead(s) across ".count($data['agents']).' agent(s).')
-                                ->success()->send();
-                        })
-                        ->deselectRecordsAfterCompletion(),
-                    Tables\Actions\DeleteBulkAction::make(),
-                ]),
-            ])
-            ->defaultSort('created_at', 'desc');
+                self::referAction(),
+            ]);
+        // No checkIfRecordIsSelectableUsing: getEloquentQuery() already drops contact-less entries,
+        // and that callback makes Filament load every matching row to count selectables (OOM on real data).
     }
 
-    public static function infolist(Infolist $infolist): Infolist
+    /** «ارجاع به کارشناس فروش»: single or round robin, with the 30-day duplicate confirm (05 §5). */
+    public static function referAction(): Tables\Actions\BulkAction
     {
-        return $infolist->schema([
-            Section::make('Lead')->schema([
-                Grid::make(3)->schema([
-                    TextEntry::make('name'),
-                    TextEntry::make('phone')->icon('heroicon-m-phone'),
-                    TextEntry::make('email')->icon('heroicon-m-envelope'),
-                    TextEntry::make('source.name')->label('Original source')->badge(),
-                    TextEntry::make('reEngagedSource.name')->label('Re-engaged via')->badge()->placeholder('—'),
-                    TextEntry::make('soldSource.name')->label('Closed via')->badge()->placeholder('—'),
-                    TextEntry::make('status')->badge(),
-                    TextEntry::make('estimated_value')->money(config('crm.currency', 'USD'))->label('Estimated value'),
-                    TextEntry::make('sold_amount')->money(config('crm.currency', 'USD'))->placeholder('—'),
-                ]),
-            ]),
-            Section::make('Commission preview')
-                ->schema([
-                    TextEntry::make('commission_estimate')
-                        ->label('Estimated commission')
-                        ->state(function (Lead $record) {
-                            $estimate = app(CommissionService::class)->estimateForLead($record);
+        return Tables\Actions\BulkAction::make('refer')
+            ->label('ارجاع انتخاب‌شده‌ها')
+            ->icon('heroicon-m-arrow-right-circle')
+            ->visible(fn () => (bool) auth()->user()?->can('leads.assign'))
+            ->modalHeading('ارجاع به کارشناس فروش')
+            ->form([
+                Forms\Components\Select::make('operators')->label('کارشناس')->multiple()->required()
+                    ->options(fn () => User::query()->eligibleOperators()->pluck('name', 'id'))
+                    ->helperText('با چند کارشناس، لیدها نوبتی بین آن‌ها پخش می‌شوند.'),
+                Forms\Components\TextInput::make('note')->label('توضیح برای کارشناس (اختیاری)')->maxLength(255),
+                Forms\Components\Checkbox::make('force')->label('ارجاع در هر صورت')
+                    ->helperText('لیدهایی که در ۳۰ روز اخیر ارجاع شده‌اند هم دوباره ارجاع شوند.'),
+            ])
+            ->action(function (Collection $records, array $data) {
+                try {
+                    $result = app(ReferralService::class)->assignMany(
+                        $records->pluck('id')->all(), array_map('intval', $data['operators']),
+                        $data['note'] ?? null, (bool) ($data['force'] ?? false), auth()->id(), 'لیست لیدها');
+                } catch (RuntimeException $e) {
+                    Notification::make()->title($e->getMessage())->danger()->send();
 
-                            return $estimate
-                                ? number_format($estimate['amount'], 2).' '.config('crm.currency', 'USD')." (rate {$estimate['rate']}% — rule “{$estimate['rule']->name}”)"
-                                : 'No matching commission rule';
-                        }),
-                ]),
-            Section::make('Activity log')
-                ->schema([
-                    RepeatableEntry::make('activities')
-                        ->hiddenLabel()
-                        ->state(fn (Lead $record) => $record->activities->map(fn ($a) => [
-                            'type' => $a->type->label(),
-                            'agent' => $a->agent->name ?? 'system',
-                            'notes' => $a->notes,
-                            'occurred_at' => $a->occurred_at->format('Y-m-d H:i'),
-                        ])->all())
-                        ->schema([
-                            TextEntry::make('type')->badge(),
-                            TextEntry::make('agent'),
-                            TextEntry::make('notes'),
-                            TextEntry::make('occurred_at'),
-                        ])
-                        ->columns(4),
-                ])
-                ->collapsed(),
-        ]);
+                    return;
+                }
+                $assigned = $result['assigned'];
+                $duplicates = $result['duplicates'];
+
+                if ($duplicates > 0) {
+                    // A duplicate holds back its whole source (05 §5 step 4): say how many were not referred.
+                    Notification::make()->title($result['skipped'].' لید ارجاع نشد: '.$duplicates.' مورد در ۳۰ روز اخیر ارجاع شده‌اند.')
+                        ->body('برای ارجاع آن‌ها، دوباره با گزینه «ارجاع در هر صورت» ارجاع دهید.')->warning()->persistent()->send();
+                }
+                if ($assigned > 0) {
+                    Notification::make()->title($assigned.' لید ارجاع شد و در CRM کارشناس قرار گرفت.')->success()->send();
+                }
+            })
+            ->deselectRecordsAfterCompletion();
     }
 
     public static function getPages(): array
     {
         return [
             'index' => Pages\ListLeads::route('/'),
-            'create' => Pages\CreateLead::route('/create'),
             'view' => Pages\ViewLead::route('/{record}'),
-            'edit' => Pages\EditLead::route('/{record}/edit'),
         ];
     }
 }

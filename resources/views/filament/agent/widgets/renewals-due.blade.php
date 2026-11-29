@@ -1,11 +1,19 @@
-<div class="p-4 rounded-xl bg-white shadow-sm dark:bg-gray-800 filament-widgets-component">
-    <h3 class="text-lg font-semibold mb-2">Renewals coming up</h3>
-    @forelse ($renewals as $row)
-        <div class="flex justify-between py-1 border-b border-gray-100 dark:border-gray-700">
-            <span class="font-medium">{{ $row['customer'] }}</span>
-            <span class="text-sm text-warning-600 dark:text-warning-400">{{ $row['subscriptions']->join(' · ') }}</span>
-        </div>
-    @empty
-        <p class="text-sm text-gray-500">No subscriptions renewing in the next {{ config('crm.subscriptions.renewal_window', 30) }} days.</p>
-    @endforelse
-</div>
+<x-filament-widgets::widget>
+    <x-filament::section>
+        <x-slot:heading>تمدید اشتراک</x-slot:heading>
+        @if ($renewals === [])
+            <p class="crm-empty">داده‌ای یافت نشد.</p>
+        @else
+            <table class="crm-table">
+                <tbody>
+                @foreach ($renewals as $row)
+                    <tr>
+                        <td><x-filament::link :href="$row['url']">{{ $row['customer'] }}</x-filament::link></td>
+                        <td class="text-end text-gray-600 dark:text-gray-400">{{ $row['text'] }}</td>
+                    </tr>
+                @endforeach
+                </tbody>
+            </table>
+        @endif
+    </x-filament::section>
+</x-filament-widgets::widget>

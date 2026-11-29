@@ -18,19 +18,19 @@ class EventIngestController extends Controller
         $body = $request->getContent();
 
         if ($secret === '') {
-            return response()->json(['error' => ['code' => 'NOT_CONFIGURED', 'message' => 'CRM_EVENT_SECRET is not set']], 503);
+            return response()->json(['error' => ['code' => 'NOT_CONFIGURED', 'message' => 'مقدار CRM_EVENT_SECRET تنظیم نشده است']], 503);
         }
 
         $signature = (string) $request->header('X-Signature', '');
         $expected = 'sha256='.hash_hmac('sha256', $body, $secret);
 
         if (! hash_equals($expected, $signature)) {
-            return response()->json(['error' => ['code' => 'BAD_SIGNATURE', 'message' => 'Invalid signature']], 401);
+            return response()->json(['error' => ['code' => 'BAD_SIGNATURE', 'message' => 'امضا نامعتبر است']], 401);
         }
 
         $event = json_decode($body, true);
         if (! is_array($event)) {
-            return response()->json(['error' => ['code' => 'BAD_JSON', 'message' => 'Body must be a JSON event envelope']], 422);
+            return response()->json(['error' => ['code' => 'BAD_JSON', 'message' => 'بدنه درخواست باید یک پاکت رویداد JSON باشد']], 422);
         }
 
         $result = $intake->accept($event);

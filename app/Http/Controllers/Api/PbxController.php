@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Events\IncomingCall;
+use App\Filament\Agent\Pages\CustomerFile;
 use App\Models\CrmCallLog;
 use App\Models\Customer;
 use App\Models\User;
@@ -71,7 +72,7 @@ class PbxController extends Controller
     {
         $user = $request->user();
 
-        if ($user === null || $user->operatorCode() === null) {
+        if ($user === null || ! $user->is_active || $user->operatorCode() === null) {
             return response()->json(['status' => false]);
         }
 
@@ -86,6 +87,11 @@ class PbxController extends Controller
     /** Desktop notifier lookup — token-based (04 §5.6). */
     public function notification(Request $request): JsonResponse
     {
+        // A deactivated agent's token must not keep reading customer data.
+        if (! $request->user()?->is_active) {
+            return response()->json(['status' => false], 403);
+        }
+
         $phone = PbxService::fixNumber((string) $request->query('phone', ''));
         if ($phone === null || $phone === '0') {
             return response()->json(['status' => false]);
@@ -100,7 +106,7 @@ class PbxController extends Controller
                 'user_id' => null,
                 'namefamily' => 'نامشخص',
                 'phone' => $phone,
-                'url' => url('/agent/customers?search='.$phone),
+                'url' => CustomerFile::getUrl(['phone' => $phone], panel: 'agent'),
             ]);
         }
 
@@ -122,7 +128,7 @@ class PbxController extends Controller
             'last_call' => $lastOperator ?? false,
             'namefamily' => trim((string) $customer->name) ?: 'نامشخص',
             'phone' => $phone,
-            'url' => url('/agent/customers/'.$customer->id),
+            'url' => CustomerFile::getUrl(['user' => $customer->id], panel: 'agent'),
         ]);
     }
 }

@@ -1,8 +1,9 @@
-COMPOSE        := docker compose -f docker-compose.yml
+# No -f: compose then also reads a local docker-compose.override.yml (e.g. the legacy DB network) when there is one.
+COMPOSE        := docker compose
 COMPOSE_STG    := docker compose -f docker-compose.staging.yml
-COMPOSE_PROD   := docker compose -f docker-compose.production.yml
+COMPOSE_PROD   := docker compose -f docker-compose.production.yml --env-file .env.production
 
-.PHONY: help up down restart logs ps shell tinker key migrate fresh seed seed-demo \
+.PHONY: help up assets down restart logs ps shell tinker key migrate fresh seed seed-demo \
         test lint analyse cache-clear staging-up staging-down staging-migrate \
         prod-up prod-down prod-migrate
 
@@ -11,6 +12,10 @@ help: ## Show available targets
 
 up: ## Build and start the local stack
 	$(COMPOSE) up -d --build
+
+assets: ## Build the panel theme (Vite) into public/build, in a Node container
+	docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp -v "$(CURDIR)":/app -v laravel-crm_vendor:/app/vendor:ro -w /app node:22-alpine \
+		sh -c "npm ci --no-audit --no-fund && npm run build"
 
 down: ## Stop the local stack
 	$(COMPOSE) down
@@ -45,7 +50,8 @@ seed: ## Seed base data (roles, sources, rules, admin user)
 seed-demo: ## Seed demo data (leads, customers, orders)
 	$(COMPOSE) exec -e SEED_DEMO_DATA=true app php artisan db:seed --class=DemoDataSeeder --force
 
-test: ## Run the test suite
+test: ## Run the test suite (PostgreSQL database crm_test, created when missing)
+	@$(COMPOSE) exec -T postgres createdb -U crm crm_test 2>/dev/null || true
 	$(COMPOSE) exec app php artisan test
 
 lint: ## Run Pint (code style fixer)

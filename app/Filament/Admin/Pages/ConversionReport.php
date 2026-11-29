@@ -3,6 +3,10 @@
 namespace App\Filament\Admin\Pages;
 
 use App\Services\Leads\ConversionReportService;
+use App\Services\Legacy\LegacyDisabled;
+use App\Services\Legacy\LegacyQueryTimeout;
+use App\Support\Jalali;
+use Filament\Notifications\Notification;
 use Filament\Pages\Page;
 use Illuminate\Support\Carbon;
 
@@ -13,8 +17,6 @@ use Illuminate\Support\Carbon;
 class ConversionReport extends Page
 {
     protected static ?string $navigationIcon = 'heroicon-o-chart-bar';
-
-    protected static ?string $navigationGroup = 'مدیریت لیدها';
 
     protected static ?string $title = 'گزارش نرخ تبدیل';
 
@@ -40,6 +42,17 @@ class ConversionReport extends Page
 
     public bool $calculated = false;
 
+    public static function canAccess(): bool
+    {
+        return (bool) auth()->user()?->can('analytics.conversion');
+    }
+
+    /** Whose referrals the report covers: everyone's here, one agent's in the agent panel. */
+    protected function operatorId(): ?int
+    {
+        return null;
+    }
+
     public function mount(): void
     {
         $this->referral_from = now()->subDays(30)->toDateString();
@@ -48,22 +61,29 @@ class ConversionReport extends Page
         $this->purchase_to = now()->toDateString();
     }
 
+    private function day(?string $value): \Carbon\Carbon
+    {
+        return Jalali::parse((string) $value) ?? Carbon::parse($value);
+    }
+
     public function calculate(): void
     {
         $service = app(ConversionReportService::class);
 
         try {
             $this->rows = $service->report(
-                ['from' => Carbon::parse($this->referral_from)->startOfDay(), 'to' => Carbon::parse($this->referral_to)->endOfDay()],
-                ['from' => Carbon::parse($this->purchase_from)->startOfDay(), 'to' => Carbon::parse($this->purchase_to)->endOfDay()],
+                ['from' => $this->day($this->referral_from)->startOfDay(), 'to' => $this->day($this->referral_to)->endOfDay()],
+                ['from' => $this->day($this->purchase_from)->startOfDay(), 'to' => $this->day($this->purchase_to)->endOfDay()],
                 ['kind' => $this->purchase_kind],
                 $this->report_view,
                 $this->grouping,
+                $this->operatorId(),
             );
             $this->calculated = true;
-        } catch (\Throwable) {
+        } catch (LegacyDisabled|LegacyQueryTimeout $e) {
             $this->rows = [];
             $this->calculated = true;
+            Notification::make()->title('گزارش محاسبه نشد: '.$e->getMessage())->danger()->send();
         }
     }
 }

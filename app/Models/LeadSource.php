@@ -10,8 +10,9 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 /**
- * A lead source tab (spec 05 §2): a system source, a custom source or a
- * saved segment. The driver decides where rows come from, crm_lead_type
+ * A lead source (spec 05 §2): a system source fed by an adapter or a
+ * custom source fed by file imports. Every source stores its own
+ * entries (driver "stored"); crm_lead_type
  * is what a referral from this source writes, and the badge + commission
  * rate are per-source too.
  *
@@ -27,19 +28,7 @@ class LeadSource extends Model
 
     public const KIND_CUSTOM = 'custom';
 
-    public const KIND_SEGMENT = 'segment';
-
     public const DRIVER_STORED = 'stored';
-
-    public const DRIVER_UTM = 'utm';
-
-    public const DRIVER_ORGANIC = 'organic';
-
-    public const DRIVER_SEGMENT = 'segment';
-
-    public const DRIVER_ALL = 'all';
-
-    public const DRIVER_INVOICES = 'invoices';
 
     protected $fillable = [
         'name',
@@ -68,12 +57,6 @@ class LeadSource extends Model
             'config' => 'array',
             'commission_percent' => 'decimal:2',
         ];
-    }
-
-    /** @return HasMany<Lead, $this> */
-    public function leads(): HasMany
-    {
-        return $this->hasMany(Lead::class);
     }
 
     /** @return HasMany<LeadEntry, $this> */

@@ -94,6 +94,17 @@ final class Jalali
         return [$gy, $gm, $gd];
     }
 
+    /** A year is leap when 12/30 survives a Jalali → Gregorian → Jalali round trip (same rule as the jdf conversion). */
+    public static function isLeap(int $jy): bool
+    {
+        return self::toJalali(...self::toGregorian($jy, 12, 30)) === [$jy, 12, 30];
+    }
+
+    public static function daysInMonth(int $jy, int $jm): int
+    {
+        return $jm <= 6 ? 31 : ($jm <= 11 ? 30 : (self::isLeap($jy) ? 30 : 29));
+    }
+
     /** Format any date/time as "Y/m/d" (or a custom pattern) in Jalali. */
     public static function format(DateTimeInterface|CarbonInterface|string|null $date, string $pattern = 'Y/m/d'): string
     {
@@ -150,7 +161,12 @@ final class Jalali
 
         if (str_contains($datePart, '-')) {
             // Gregorian input.
-            return Carbon::createFromFormat('Y-m-d H:i:s', "$datePart $time", $timezone) ?: null;
+            [$y, $mo, $d] = array_map('intval', explode('-', $datePart));
+            if (! checkdate($mo, $d, $y) || ! self::validTime($time)) {
+                return null;
+            }
+
+            return Carbon::createFromFormat('Y-m-d H:i:s', sprintf('%04d-%02d-%02d %s', $y, $mo, $d, $time), $timezone) ?: null;
         }
 
         $parts = explode('/', $datePart);
@@ -163,9 +179,20 @@ final class Jalali
             $jy += 1300; // "05/08/30" → 1305? legacy shorthand: treat as 13xx.
         }
 
+        if ($jm < 1 || $jm > 12 || $jd < 1 || $jd > self::daysInMonth($jy, $jm) || ! self::validTime($time)) {
+            return null;
+        }
+
         [$gy, $gm, $gd] = self::toGregorian($jy, $jm, $jd);
 
         return Carbon::createFromFormat('Y-m-d H:i:s', sprintf('%04d-%02d-%02d %s', $gy, $gm, $gd, $time), $timezone) ?: null;
+    }
+
+    private static function validTime(string $time): bool
+    {
+        [$h, $i, $s] = array_map('intval', explode(':', $time));
+
+        return $h < 24 && $i < 60 && $s < 60;
     }
 
     /** Jalali month key "1405-09" used by commission reporting (09 §2.2). */

@@ -1,15 +1,15 @@
 <x-filament-panels::page>
     <div class="flex flex-wrap gap-2 text-sm">
-        <span class="rounded bg-gray-100 px-3 py-1.5 dark:bg-gray-800">تماس گرفته نشده: {{ \App\Support\Persian::toPersian((string) $notCalledCount) }}</span>
+        <span class="an-badge">تماس گرفته نشده: {{ \App\Support\Persian::toPersian((string) $notCalledCount) }}</span>
         @foreach ($outcomeCounts as $id => $count)
-            <span class="rounded bg-gray-100 px-3 py-1.5 dark:bg-gray-800">{{ $outcomes[$id] ?? $id }}: {{ \App\Support\Persian::toPersian((string) $count) }}</span>
+            <span class="an-badge">{{ $outcomes[$id] ?? $id }}: {{ \App\Support\Persian::toPersian((string) $count) }}</span>
         @endforeach
     </div>
 
     <div class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-4">
-        <input type="date" wire:model.live.debounce.500ms="date_start" wire:change="loadRows" class="w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
-        <input type="date" wire:model.live.debounce.500ms="date_end" wire:change="loadRows" class="w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
-        <select wire:model.live="status" wire:change="loadRows" class="w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
+        <x-jalali-date wire:model.live="date_start" wire:change="loadRows" class="w-full an-input" />
+        <x-jalali-date wire:model.live="date_end" wire:change="loadRows" class="w-full an-input" />
+        <select wire:model.live="status" wire:change="loadRows" class="w-full an-input">
             <option value="oncall">تماس گرفته نشده</option>
             <option value="all">همه</option>
             @foreach ($outcomes as $id => $name)
@@ -18,7 +18,7 @@
         </select>
     </div>
 
-    <div class="mt-6 overflow-x-auto">
+    <div class="an-panel mt-6 overflow-x-auto">
         <table class="w-full text-sm">
             <thead>
             <tr class="border-b border-gray-200 text-right dark:border-gray-700">
@@ -61,12 +61,12 @@
 
     <x-filament::modal wire:model="outcome_row">
         <x-slot name="heading">ثبت وضعیت تماس</x-slot>
-        <select wire:model="outcome_status" class="w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
+        <select wire:model="outcome_status" class="w-full an-input">
             @foreach ($outcomes as $id => $name)
                 <option value="{{ $id }}">{{ $name }}</option>
             @endforeach
         </select>
-        <textarea wire:model="outcome_note" rows="3" placeholder="یادداشت (اختیاری)" class="mt-3 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700"></textarea>
+        <textarea wire:model="outcome_note" rows="3" placeholder="یادداشت (اختیاری)" class="mt-3 w-full an-input"></textarea>
         <x-slot name="footer">
             <div class="flex gap-2">
                 <x-filament::button wire:click="recordOutcome">ثبت</x-filament::button>

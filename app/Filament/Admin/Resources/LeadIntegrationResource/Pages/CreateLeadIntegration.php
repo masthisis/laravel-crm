@@ -27,7 +27,7 @@ class CreateLeadIntegration extends CreateRecord
     {
         if ($this->plainToken !== '') {
             Notification::make()
-                ->title('Integration token — copy it now')
+                ->title('توکن یکپارچه‌سازی — همین حالا کپی کنید')
                 ->body($this->plainToken)
                 ->persistent()
                 ->success()

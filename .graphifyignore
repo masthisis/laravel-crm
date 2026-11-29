@@ -1,0 +1,8 @@
+# Vendored and built frontend assets: minified bundles that flood the graph with noise
+public/js/filament/
+public/css/filament/
+public/build/
+public/fonts/
+public/storage/
+storage/
+bootstrap/cache/

@@ -12,6 +12,8 @@ COPY --from=mlocati/php-extension-installer:latest /usr/bin/install-php-extensio
 RUN install-php-extensions pdo_pgsql pdo_mysql bcmath intl zip opcache pcntl \
     && apk add --no-cache bash fcgi
 
+COPY docker/php-uploads.ini /usr/local/etc/php/conf.d/zz-uploads.ini
+
 WORKDIR /var/www/html
 
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
@@ -36,19 +38,40 @@ ENTRYPOINT ["./docker/entrypoint.sh"]
 CMD ["php-fpm"]
 
 # ------------------------------------------------------------------
-# app — production php-fpm image (also used for workers/scheduler)
+# vendor — production composer dependencies (the theme build reads vendor/filament)
 # ------------------------------------------------------------------
-FROM base AS app
-
-ENV APP_ENV=production
-ENV APP_DEBUG=false
+FROM base AS vendor
 
 COPY composer.json composer.lock* ./
 
 RUN composer install --no-dev --no-scripts --no-autoloader --no-interaction --no-progress --prefer-dist \
     || composer update --no-dev --no-scripts --no-autoloader --no-interaction --no-progress --prefer-dist
 
+# ------------------------------------------------------------------
+# assets — the Filament panel theme (Vite + Tailwind 3) → public/build
+# ------------------------------------------------------------------
+FROM node:22-alpine AS assets
+
+WORKDIR /app
+
+COPY package.json package-lock.json vite.config.js postcss.config.js ./
+RUN npm ci --no-audit --no-fund
+
+COPY resources resources
+COPY app app
+COPY --from=vendor /var/www/html/vendor/filament vendor/filament
+RUN npm run build
+
+# ------------------------------------------------------------------
+# app — production php-fpm image (also used for workers/scheduler)
+# ------------------------------------------------------------------
+FROM vendor AS app
+
+ENV APP_ENV=production
+ENV APP_DEBUG=false
+
 COPY . .
+COPY --from=assets /app/public/build public/build
 
 RUN composer dump-autoload --optimize --no-dev --classmap-authoritative \
     && chown -R www-data:www-data storage bootstrap/cache \

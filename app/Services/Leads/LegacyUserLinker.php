@@ -2,8 +2,8 @@
 
 namespace App\Services\Leads;
 
-use App\Models\Customer;
 use App\Models\LeadContact;
+use App\Services\Customers\CustomerIdentityResolver;
 use App\Support\PhoneNormalizer;
 use Illuminate\Support\Facades\Date;
 
@@ -20,9 +20,7 @@ class LegacyUserLinker
 
     public function findCustomerId(string $canonical): ?int
     {
-        $customer = Customer::findByCanonicalPhone($canonical);
-
-        return $customer?->id;
+        return (new CustomerIdentityResolver)->idForPhone($canonical);
     }
 
     /**

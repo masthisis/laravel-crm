@@ -28,7 +28,7 @@ class CaptureChannelRegistry
     public function extend(string $channelClass): static
     {
         if (! is_a($channelClass, LeadChannel::class, true)) {
-            throw new InvalidArgumentException("{$channelClass} must implement LeadChannel.");
+            throw new InvalidArgumentException("{$channelClass} باید LeadChannel را پیاده‌سازی کند.");
         }
 
         $this->channels = collect($this->channels)

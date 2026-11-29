@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Jobs\LinkAgentHistory;
 use App\Support\Roles;
 use Database\Factories\UserFactory;
 use Filament\Models\Contracts\FilamentUser;
@@ -36,9 +37,11 @@ class User extends Authenticatable implements FilamentUser, MustVerifyEmailContr
     protected $fillable = [
         'name',
         'email',
+        'username',
         'password',
         'is_active',
         'exten',
+        'legacy_operator_id',
         'may_receive_referrals',
         'is_commission_manager',
     ];
@@ -47,6 +50,20 @@ class User extends Authenticatable implements FilamentUser, MustVerifyEmailContr
         'password',
         'remember_token',
     ];
+
+    /** An extension given after the history import links that agent's old referrals, codes and call queue. */
+    protected static function booted(): void
+    {
+        static::saved(function (User $user) {
+            if (filled($user->exten) && ($user->wasRecentlyCreated || $user->wasChanged('exten'))) {
+                LinkAgentHistory::dispatch(trim((string) $user->exten));
+            }
+            // Deactivated by any path (table action, edit form): the call-app tokens stop working with the panel login.
+            if ($user->wasChanged('is_active') && ! $user->is_active) {
+                $user->tokens()->delete();
+            }
+        });
+    }
 
     protected function casts(): array
     {
@@ -61,13 +78,13 @@ class User extends Authenticatable implements FilamentUser, MustVerifyEmailContr
 
     /**
      * Panel access is driven by roles:
-     * admin panel -> admin / super_admin, agent panel -> sales_staff / super_admin.
+     * admin panel -> the two managers and the developer, agent panel -> the two agent roles.
      */
     public function canAccessPanel(Panel $panel): bool
     {
         $roleAllowed = match ($panel->getId()) {
-            'admin' => $this->hasAnyRole(['admin', 'super_admin']),
-            'agent' => $this->hasAnyRole(['sales_staff', 'super_admin']),
+            'admin' => $this->hasAnyRole([...Roles::managers(), Roles::DEVELOPER]),
+            'agent' => $this->hasAnyRole(Roles::agents()),
             default => false,
         };
 
@@ -85,7 +102,7 @@ class User extends Authenticatable implements FilamentUser, MustVerifyEmailContr
      */
     public function scopeActiveAgents(Builder $query): Builder
     {
-        return $query->role(Roles::SALES_STAFF)->where('is_active', true)->orderBy('name');
+        return $query->role(Roles::agents())->where('is_active', true)->orderBy('name');
     }
 
     /**
@@ -97,7 +114,8 @@ class User extends Authenticatable implements FilamentUser, MustVerifyEmailContr
      */
     public function scopeEligibleOperators(Builder $query): Builder
     {
-        return $query->where('is_active', true)
+        return $query->role(Roles::agents())
+            ->where('is_active', true)
             ->where('may_receive_referrals', true)
             ->whereNotNull('exten')
             ->where('exten', '!=', '')
@@ -116,23 +134,5 @@ class User extends Authenticatable implements FilamentUser, MustVerifyEmailContr
     public function referrals(): HasMany
     {
         return $this->hasMany(CrmReferral::class, 'referred_by');
-    }
-
-    /** @return HasMany<Lead, $this> */
-    public function agentLeads(): HasMany
-    {
-        return $this->hasMany(Lead::class, 'assigned_agent_id');
-    }
-
-    /** @return HasMany<Commission, $this> */
-    public function commissions(): HasMany
-    {
-        return $this->hasMany(Commission::class, 'agent_id');
-    }
-
-    /** @return HasMany<Order, $this> */
-    public function orders(): HasMany
-    {
-        return $this->hasMany(Order::class, 'agent_id');
     }
 }

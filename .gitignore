@@ -28,3 +28,11 @@ yarn-error.log
 /.nova
 /.vscode
 /.zed
+graphify-out
+.taste-skill
+.claude
+.codex
+.ai
+.agents
+# Local compose overrides (machine-specific networks, dev workarounds)
+docker-compose.override.yml

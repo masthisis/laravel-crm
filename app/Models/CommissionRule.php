@@ -5,31 +5,14 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
+/** Commission rate by source combination (null source = any). */
 class CommissionRule extends Model
 {
-    protected $fillable = [
-        'name',
-        'description',
-        'original_source_id',
-        're_engaged_source_id',
-        'sold_source_id',
-        'rate',
-        'priority',
-        'is_active',
-    ];
+    protected $guarded = [];
 
     protected function casts(): array
     {
-        return [
-            'rate' => 'decimal:2',
-            'priority' => 'integer',
-            'is_active' => 'boolean',
-        ];
-    }
-
-    public function scopeActive($query)
-    {
-        return $query->where('is_active', true);
+        return ['rate' => 'decimal:2', 'priority' => 'integer', 'is_active' => 'boolean'];
     }
 
     /** @return BelongsTo<LeadSource, $this> */
@@ -39,9 +22,9 @@ class CommissionRule extends Model
     }
 
     /** @return BelongsTo<LeadSource, $this> */
-    public function reEngagedSource(): BelongsTo
+    public function reengagedSource(): BelongsTo
     {
-        return $this->belongsTo(LeadSource::class, 're_engaged_source_id');
+        return $this->belongsTo(LeadSource::class, 'reengaged_source_id');
     }
 
     /** @return BelongsTo<LeadSource, $this> */

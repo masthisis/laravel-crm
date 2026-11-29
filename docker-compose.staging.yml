@@ -46,6 +46,16 @@ services:
       - app
     restart: unless-stopped
 
+  # WebSocket server for live in-app notifications (Laravel Reverb), reached through nginx /app/.
+  reverb:
+    image: ${APP_IMAGE:-ghcr.io/masthisis/laravel-crm:staging}
+    env_file: .env.staging
+    environment:
+      CONTAINER_ROLE: reverb
+    depends_on:
+      - app
+    restart: always
+
   postgres:
     image: postgres:16-alpine
     environment:

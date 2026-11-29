@@ -2,44 +2,34 @@
 
 namespace App\Filament\Admin\Widgets;
 
-use App\Enums\CommissionStatus;
-use App\Enums\LeadStatus;
-use App\Models\Commission;
-use App\Models\Lead;
-use App\Models\Order;
+use App\Filament\Admin\Resources\LeadResource;
+use App\Models\LeadContact;
+use App\Models\LeadEntry;
+use App\Services\Leads\ConversionReportService;
+use App\Support\Jalali;
+use App\Support\Persian;
 use Filament\Widgets\StatsOverviewWidget as BaseWidget;
 use Filament\Widgets\StatsOverviewWidget\Stat;
-use Illuminate\Support\Number;
 
+/** Lead flow at a glance — counts only; no income figure exists anywhere in the CRM. */
 class StatsOverviewWidget extends BaseWidget
 {
     protected function getStats(): array
     {
-        $totalLeads = Lead::count();
-        $wonLeads = Lead::query()->where('status', LeadStatus::Won)->count();
-        $revenue = (float) Order::sum('amount');
-        $payable = (float) Commission::query()->whereIn('status', [CommissionStatus::Pending, CommissionStatus::Approved])->sum('amount');
-        $paid = (float) Commission::query()->where('status', CommissionStatus::Paid)->sum('amount');
-        $currency = config('crm.currency', 'USD');
-
-        $conversion = $totalLeads > 0 ? round($wonLeads / $totalLeads * 100, 1).'%' : '—';
+        [$from, $to] = Jalali::monthRange(Jalali::monthKey(now()));
+        $rows = collect(app(ConversionReportService::class)->report(['from' => $from, 'to' => $to], ['from' => $from, 'to' => now()], ['kind' => 'order'], 'owner', 'agent'));
+        $referred = (int) $rows->sum('referred');
+        $converted = (int) $rows->sum('converted');
+        $n = fn (int|float $v) => Persian::toPersian((string) $v);
 
         return [
-            Stat::make('Total leads', $totalLeads)
-                ->description($wonLeads.' won — '.$conversion.' conversion (all time)')
-                ->color('primary')
-                ->icon('heroicon-o-user-group'),
-            Stat::make('Revenue', Number::currency($revenue, $currency))
-                ->description('Total recorded sales (all time)')
-                ->color('success')
-                ->icon('heroicon-o-banknotes'),
-            Stat::make('Commissions payable', Number::currency($payable, $currency))
-                ->description('Pending + approved')
-                ->color('warning')
-                ->icon('heroicon-o-clock'),
-            Stat::make('Commissions paid', Number::currency($paid, $currency))
-                ->color('info')
-                ->icon('heroicon-o-check-badge'),
+            Stat::make('لید امروز', $n(LeadEntry::query()->whereNotNull('contact_id')->whereDate('captured_at', today())->count()))
+                ->icon('heroicon-o-user-plus')->color('primary')->extraAttributes(['class' => 'an-tone-accent']),
+            Stat::make('ارجاع نشده', $n(LeadContact::query()->whereNull('owner_operator_id')->whereHas('entries')->count()))
+                ->icon('heroicon-o-inbox')->extraAttributes(['class' => 'an-tone-warning'])->url(LeadResource::getUrl()),
+            Stat::make('لیدهای ارجاع‌شده', $n($referred))->description('این ماه')->icon('heroicon-o-arrow-right-circle')->extraAttributes(['class' => 'an-tone-aqua']),
+            Stat::make('نرخ تبدیل', $n($referred > 0 ? round($converted * 100 / $referred, 1) : 0).'٪')
+                ->description($n($converted).' خریدار — این ماه')->icon('heroicon-o-chart-bar')->color('success')->extraAttributes(['class' => 'an-tone-success']),
         ];
     }
 }

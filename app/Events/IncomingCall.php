@@ -2,6 +2,7 @@
 
 namespace App\Events;
 
+use App\Filament\Agent\Pages\CustomerFile;
 use App\Models\CrmCallLog;
 use App\Models\Customer;
 use Illuminate\Broadcasting\Channel;
@@ -36,7 +37,7 @@ class IncomingCall implements ShouldBroadcast
     {
         $customer = Customer::findByCanonicalPhone($this->call->phone ?? '');
         $url = $customer !== null
-            ? url('/agent/customers/'.$customer->id)
+            ? CustomerFile::getUrl(['user' => $customer->id], panel: 'agent')
             : url('/agent/register/'.$this->call->phone);
 
         return [

@@ -14,12 +14,9 @@ Route::get('/embed/leads/{integration}', [LeadCaptureController::class, 'show'])
 |--------------------------------------------------------------------------
 | Agent workspace routes (spec 04)
 |--------------------------------------------------------------------------
-| The unknown-number register page (04 §3.4) — a plain route inside the
-| agent panel auth group; everything else lives in the Filament panels.
+| The old unknown-number register address (04 §3.4) only redirects to «پرونده مشتری».
 */
 Route::middleware(['web', 'auth'])->group(function () {
     Route::get('/agent/register/{phone}', [RegisterCustomerController::class, 'show'])
         ->name('agent.register.show');
-    Route::post('/agent/register/{phone}', [RegisterCustomerController::class, 'store'])
-        ->name('agent.register.store');
 });

@@ -1,17 +1,17 @@
 <x-filament-panels::page>
     <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
-        <input type="date" wire:model.live.debounce.500ms="date_start" wire:change="loadRows" class="w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
-        <input type="date" wire:model.live.debounce.500ms="date_end" wire:change="loadRows" class="w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
+        <x-jalali-date wire:model.live="date_start" wire:change="loadRows" class="w-full an-input" />
+        <x-jalali-date wire:model.live="date_end" wire:change="loadRows" class="w-full an-input" />
     </div>
 
     {{-- Chart: sales per operator --}}
-    <div class="mt-6">
-        <h3 class="text-lg font-bold">فروش به تفکیک کارشناس</h3>
+    <div class="an-panel mt-6">
+        <h3 class="an-panel-title">فروش به تفکیک کارشناس</h3>
         @forelse ($perOperator as $op)
             @php $max = collect($perOperator)->max('count') ?: 1; @endphp
             <div class="mt-2 flex items-center gap-2" wire:key="op-{{ md5($op['name']) }}">
                 <span class="w-40 shrink-0 text-sm">{{ $op['name'] }}</span>
-                <div class="h-4 rounded bg-primary-500" style="width: {{ max(4, (int) ($op['count'] / $max * 70)) }}%"></div>
+                <div class="an-hbar" style="width: {{ max(4, (int) ($op['count'] / $max * 70)) }}%"></div>
                 <span class="text-sm">{{ \App\Support\Persian::toPersian((string) $op['count']) }}</span>
             </div>
         @empty
@@ -20,8 +20,8 @@
     </div>
 
     {{-- My sales with conflict detection --}}
-    <div class="mt-8 overflow-x-auto">
-        <h3 class="mb-2 text-lg font-bold">فروش‌های من</h3>
+    <div class="an-panel mt-8 overflow-x-auto">
+        <h3 class="an-panel-title mb-2">فروش‌های من</h3>
         <table class="w-full text-sm">
             <thead>
             <tr class="border-b border-gray-200 text-right dark:border-gray-700">
@@ -36,11 +36,11 @@
             </thead>
             <tbody>
             @forelse ($mySales as $row)
-                <tr class="border-b border-gray-100 {{ $row['conflict'] ? 'bg-red-50 dark:bg-red-900/20' : '' }} dark:border-gray-800" wire:key="sale-{{ $row['id'] }}">
+                <tr class="border-b border-gray-100 {{ $row['conflict'] ? 'bg-danger-500/10' : '' }} dark:border-gray-800" wire:key="sale-{{ $row['id'] }}">
                     <td class="px-3 py-2">
                         {{ $row['customer'] }}
                         @if ($row['conflict'])
-                            <span class="mr-1 rounded bg-red-600 px-2 py-0.5 text-xs text-white" title="{{ $row['conflict_tooltip'] }}">⚠ تعارض</span>
+                            <span class="an-badge is-danger mr-1" title="{{ $row['conflict_tooltip'] }}">⚠ تعارض</span>
                         @endif
                     </td>
                     <td class="px-3 py-2" dir="ltr">{{ $row['phone'] }}</td>

@@ -12,26 +12,43 @@ beforeEach(function () {
     $this->seed(RolesAndPermissionsSeeder::class);
 });
 
-it('lets sales staff access the agent panel but not the admin panel', function () {
-    $agent = User::create(['name' => 'Agent', 'email' => 'agent-test@example.com', 'password' => 'password']);
-    $agent->assignRole(Roles::SALES_STAFF);
+function userWithRole(string $role): User
+{
+    $user = User::create(['name' => $role, 'email' => $role.'@example.com', 'password' => 'password']);
+    $user->assignRole($role);
 
-    expect($agent->canAccessPanel(Filament::getPanel('agent')))->toBeTrue()
-        ->and($agent->canAccessPanel(Filament::getPanel('admin')))->toBeFalse();
+    return $user;
+}
+
+it('lets both managers into the admin panel only', function (string $role) {
+    $user = userWithRole($role);
+
+    expect($user->canAccessPanel(Filament::getPanel('admin')))->toBeTrue()
+        ->and($user->canAccessPanel(Filament::getPanel('agent')))->toBeFalse();
+})->with([Roles::SALES_MANAGER, Roles::CRM_MANAGER]);
+
+it('lets both agent roles into the agent panel only', function (string $role) {
+    $user = userWithRole($role);
+
+    expect($user->canAccessPanel(Filament::getPanel('agent')))->toBeTrue()
+        ->and($user->canAccessPanel(Filament::getPanel('admin')))->toBeFalse();
+})->with([Roles::SALES_AGENT, Roles::SUPPORT_AGENT]);
+
+it('gives the support agent exactly the sales agent permissions', function () {
+    expect(userWithRole(Roles::SUPPORT_AGENT)->getAllPermissions()->pluck('name')->sort()->values()->all())
+        ->toBe(userWithRole(Roles::SALES_AGENT)->getAllPermissions()->pluck('name')->sort()->values()->all());
 });
 
-it('lets admins access the admin panel but not the agent panel', function () {
-    $admin = User::create(['name' => 'Admin', 'email' => 'admin-test@example.com', 'password' => 'password']);
-    $admin->assignRole(Roles::ADMIN);
+it('keeps sources, commission and money with the sales manager only', function () {
+    $sales = userWithRole(Roles::SALES_MANAGER);
+    $crm = userWithRole(Roles::CRM_MANAGER);
 
-    expect($admin->canAccessPanel(Filament::getPanel('admin')))->toBeTrue()
-        ->and($admin->canAccessPanel(Filament::getPanel('agent')))->toBeFalse();
-});
+    foreach (['sources.manage', 'commission.manage', 'analytics.sales_all', 'users.manage'] as $permission) {
+        expect($sales->can($permission))->toBeTrue()
+            ->and($crm->can($permission))->toBeFalse();
+    }
 
-it('lets super admins access both panels', function () {
-    $super = User::create(['name' => 'Super', 'email' => 'super-test@example.com', 'password' => 'password']);
-    $super->assignRole(Roles::SUPER_ADMIN);
-
-    expect($super->canAccessPanel(Filament::getPanel('admin')))->toBeTrue()
-        ->and($super->canAccessPanel(Filament::getPanel('agent')))->toBeTrue();
+    foreach (['leads.create', 'leads.import', 'leads.assign', 'analytics.conversion'] as $permission) {
+        expect($crm->can($permission))->toBeTrue();
+    }
 });

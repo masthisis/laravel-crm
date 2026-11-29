@@ -9,14 +9,14 @@ class CommissionSyncCommand extends Command
 {
     protected $signature = 'crm:commission-sync {--batch=500}';
 
-    protected $description = 'Sync paid invoices into commission earnings (spec 09 §2.3, insert-only)';
+    protected $description = 'همگام‌سازی فاکتورهای پرداخت‌شده با درآمد پورسانت (فقط درج)';
 
     public function handle(): int
     {
         $service = new CommissionSyncService((int) $this->option('batch'));
 
         if (! $service->enabled()) {
-            $this->error('Commission sync disabled: set CRM_COMMISSION_START_AT (e.g. "2026-12-01 00:00:00").');
+            $this->error('همگام‌سازی پورسانت غیرفعال است: مقدار CRM_COMMISSION_START_AT را تنظیم کنید (مثلاً «2026-12-01 00:00:00»).');
 
             return self::FAILURE;
         }
@@ -24,12 +24,12 @@ class CommissionSyncCommand extends Command
         $result = $service->sync();
 
         if ($result['skipped']) {
-            $this->line('Another sync is running — skipped.');
+            $this->line('همگام‌سازی دیگری در حال اجراست — رد شد.');
 
             return self::SUCCESS;
         }
 
-        $this->info("Recorded {$result['processed']} earning(s).");
+        $this->info("{$result['processed']} درآمد پورسانت ثبت شد.");
 
         return self::SUCCESS;
     }

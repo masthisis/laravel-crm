@@ -7,21 +7,21 @@ use Illuminate\Console\Command;
 
 class VerifyCdrCommand extends Command
 {
-    protected $signature = 'crm:verify-cdr {--minutes=40 : How far back to look for unverified calls}';
+    protected $signature = 'crm:verify-cdr {--minutes=40 : بازه بررسی تماس‌های تأییدنشده (دقیقه)}';
 
-    protected $description = 'Fill call durations and dispositions from the PBX CDR bridge (spec 04 §5.5)';
+    protected $description = 'تکمیل مدت و نتیجه تماس‌ها از پل CDR مرکز تلفن';
 
     public function handle(PbxService $pbx): int
     {
         if (! $pbx->bridgeEnabled()) {
-            $this->error('PBX bridge is not configured (CRM_PBX_BRIDGE).');
+            $this->error('پل مرکز تلفن تنظیم نشده است (CRM_PBX_BRIDGE).');
 
             return self::FAILURE;
         }
 
         $verified = $pbx->verifyCdr((int) $this->option('minutes'));
 
-        $this->info("Verified {$verified} call record(s).");
+        $this->info("{$verified} تماس تأیید شد.");
 
         return self::SUCCESS;
     }

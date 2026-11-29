@@ -50,11 +50,20 @@ final class Persian
         return $persianDigits ? (self::toPersian($digits).' تومان') : $label;
     }
 
-    /** Extract the integer amount from a free-text total ("2500000", "۲,۵۰۰,۰۰۰"). */
+    /**
+     * The whole amount in a free-text total: "2500000", "۲,۵۰۰,۰۰۰", " 140000000",
+     * "8123508.9" (rounded). Grouping commas are dropped and a decimal point is
+     * kept, not read as a digit. A negative total (wallet larger than the price)
+     * or one with no digits is 0 paid.
+     */
     public static function toInt(?string $value): int
     {
-        $latin = preg_replace('/[^0-9]/', '', self::digits($value ?? '') ?? '');
+        $latin = str_replace(['٫'], '.', self::digits($value ?? '') ?? '');
+        $latin = preg_replace('/[,٬\s\x{200C}]/u', '', $latin) ?? '';
+        if (! preg_match('/-?\d*\.?\d+/', $latin, $m)) {
+            return 0;
+        }
 
-        return (int) $latin;
+        return max(0, (int) round((float) $m[0]));
     }
 }

@@ -2,95 +2,42 @@
 
 namespace App\Services\Capture;
 
-use App\Enums\LeadStatus;
-use App\Events\DuplicateCaptureIgnored;
-use App\Events\LeadCaptured;
-use App\Events\LeadReengaged;
-use App\Models\Lead;
 use App\Models\LeadIntegration;
+use App\Services\Leads\CaptureResult;
+use App\Services\Leads\LeadCaptureService;
 
 /**
- * Channel-agnostic lead capture: idempotency for duplicates, automatic
- * re-engagement detection across sources, event dispatching. The
- * controller (or any queue job) supplies the integration and the
- * channel-mapped attributes.
+ * Leads arriving through an integration (webhook, embedded form): the
+ * channel maps the payload, the one capture path stores it as an entry
+ * of the integration's source (spec 05 §3). A number that comes back is
+ * a new entry of the same contact ("returning"), never a second lead.
  */
 class CaptureService
 {
+    public function __construct(private readonly LeadCaptureService $leads) {}
+
     /**
-     * @param  array<string, mixed>  $attributes  Channel-mapped lead attributes
+     * @param  array<string, mixed>  $attributes  channel-mapped: name, phone, email, notes, meta
      * @return array{status: int, payload: array<string, mixed>}
      */
     public function capture(LeadIntegration $integration, array $attributes): array
     {
-        $source = $integration->source;
-
-        // Re-engagement: if an open lead with the same phone already
-        // exists from ANOTHER source, flag the new source as the
-        // re-engagement channel instead of creating a duplicate.
-        $existing = Lead::query()
-            ->where('phone', $attributes['phone'])
-            ->whereNotIn('status', [LeadStatus::Won->value, LeadStatus::Lost->value])
-            ->latest()
-            ->first();
-
-        if ($existing !== null && (int) $existing->source_id !== (int) $source->id) {
-            $existing->update([
-                're_engaged_source_id' => $source->id,
-                're_engaged_at' => now(),
-                'status' => LeadStatus::ReEngaged,
-                'email' => $existing->email ?? ($attributes['email'] ?? null),
-            ]);
-
-            LeadReengaged::dispatch($existing, $integration);
-
-            return [
-                'status' => 200,
-                'payload' => [
-                    'message' => 'Welcome back! Your request was recorded.',
-                    'data' => [
-                        'id' => $existing->id,
-                        'status' => $existing->status->value,
-                        're_engaged' => true,
-                    ],
-                ],
-            ];
-        }
-
-        if ($existing !== null) {
-            // Same source, already an open lead — idempotent response.
-            DuplicateCaptureIgnored::dispatch($existing, $integration);
-
-            return [
-                'status' => 200,
-                'payload' => [
-                    'message' => 'You are already in our system. We will contact you soon!',
-                    'data' => [
-                        'id' => $existing->id,
-                        'status' => $existing->status->value,
-                        'duplicate' => true,
-                    ],
-                ],
-            ];
-        }
-
-        $lead = Lead::create([
-            ...$attributes,
-            'source_id' => $source->id,
-            'status' => LeadStatus::New,
+        $result = $this->leads->capture($integration->source, [
+            'phone' => $attributes['phone'] ?? null,
+            'name' => $attributes['name'] ?? null,
+            'payload' => array_filter([
+                'email' => $attributes['email'] ?? null,
+                'comment' => $attributes['notes'] ?? null,
+                ...($attributes['meta'] ?? []),
+            ], fn ($v) => $v !== null && $v !== ''),
         ]);
 
-        LeadCaptured::dispatch($lead, $integration);
-
-        return [
-            'status' => 201,
-            'payload' => [
-                'message' => 'Thank you! We will contact you shortly.',
-                'data' => [
-                    'id' => $lead->id,
-                    'status' => $lead->status->value,
-                ],
-            ],
-        ];
+        return match ($result->status) {
+            CaptureResult::CAPTURED => ['status' => 201, 'payload' => ['message' => 'سپاس‌گزاریم! به‌زودی با شما تماس می‌گیریم.', 'data' => ['id' => $result->entryId]]],
+            CaptureResult::RETURNING, CaptureResult::ALREADY_CAPTURED => ['status' => 200, 'payload' => ['message' => 'درخواست شما ثبت شد. به‌زودی با شما تماس می‌گیریم!', 'data' => ['id' => $result->entryId, 'returning' => true]]],
+            // Stored flagged (leads are never dropped), but the sender must know.
+            CaptureResult::INVALID_PHONE => ['status' => 422, 'payload' => ['message' => 'شماره موبایل معتبر نیست.', 'errors' => ['phone' => ['شماره موبایل معتبر نیست.']]]],
+            default => ['status' => 422, 'payload' => ['message' => 'این منبع لید ورودی نمی‌پذیرد.']],
+        };
     }
 }

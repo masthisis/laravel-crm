@@ -39,6 +39,13 @@ class LeadCaptureService
      */
     public function capture(string|LeadSource $source, array $row): CaptureResult
     {
+        // Legacy/import rows carry free text in these (sentences in a name field); clip to the 255 columns so one row can't fail a batch.
+        foreach (['name', 'family', 'phone'] as $field) {
+            if (isset($row[$field]) && is_scalar($row[$field])) {
+                $row[$field] = mb_substr(trim((string) $row[$field]), 0, 255);
+            }
+        }
+
         $source = $source instanceof LeadSource ? $source : LeadSource::query()->where('slug', $source)->first();
 
         if ($source === null) {
@@ -60,7 +67,14 @@ class LeadCaptureService
         $payload = $row['payload'] ?? [];
         $payload = is_array($payload) ? $payload : [];
 
+        $originRef = $row['origin_ref'] ?? null;
+
         if ($canonical === null) {
+            // A replayed row with an invalid phone is not stored twice.
+            if ($originRef !== null && LeadEntry::query()->forOrigin($source->id, $originRef)->exists()) {
+                return new CaptureResult(CaptureResult::ALREADY_CAPTURED, null, null, null, 'duplicate_origin');
+            }
+
             // Keep the entry, flagged — leads are never dropped silently.
             $entry = LeadEntry::create([
                 'source_id' => $source->id,
@@ -78,21 +92,18 @@ class LeadCaptureService
             return new CaptureResult(CaptureResult::INVALID_PHONE, $entry->id, null, null, 'invalid_phone_format');
         }
 
+        // Resolve first: a replay may still complete the contact's account link and name.
         $contact = $this->resolveContact($source, $canonical, $row, $capturedAt);
+
+        // Idempotent insert: (source_id, origin_ref).
+        if ($originRef !== null && LeadEntry::query()->forOrigin($source->id, $originRef)->exists()) {
+            return new CaptureResult(CaptureResult::ALREADY_CAPTURED, null, $contact->id, $canonical, 'duplicate_origin');
+        }
 
         $hadEntryBefore = LeadEntry::query()
             ->where('source_id', $source->id)
             ->where('contact_id', $contact->id)
             ->exists();
-
-        // Idempotent insert: (source_id, origin_ref).
-        $originRef = $row['origin_ref'] ?? null;
-        $exists = $originRef !== null
-            && LeadEntry::query()->forOrigin($source->id, $originRef)->exists();
-
-        if ($exists) {
-            return new CaptureResult(CaptureResult::ALREADY_CAPTURED, null, $contact->id, $canonical, 'duplicate_origin');
-        }
 
         $entry = LeadEntry::create([
             'source_id' => $source->id,

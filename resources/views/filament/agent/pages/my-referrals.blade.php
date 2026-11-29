@@ -1,138 +1,184 @@
 <x-filament-panels::page>
-    {{-- Filters (bug 11 #9: actually applied) --}}
-    <div class="grid grid-cols-1 gap-4 md:grid-cols-4">
-        <div>
-            <x-filament::label>از تاریخ</x-filament::label>
-            <input type="date" wire:model.live.debounce.500ms="date_start" wire:change="loadRows"
-                   class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
-        </div>
-        <div>
-            <x-filament::label>تا تاریخ</x-filament::label>
-            <input type="date" wire:model.live.debounce.500ms="date_end" wire:change="loadRows"
-                   class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
-        </div>
-        <div>
-            <x-filament::label>جستجوی شماره</x-filament::label>
-            <input type="text" wire:model.live.debounce.500ms="phone" wire:change="loadRows" placeholder="مثلا 912…"
-                   class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
-        </div>
-        <div class="flex items-end">
-            <x-filament::button wire:click="loadRows">به‌روزرسانی</x-filament::button>
-        </div>
-    </div>
+    @php
+        $pbx = \App\Services\Phone\PbxService::enabled();
+        $sms = app(\App\Services\Sms\SmsService::class)->enabled();
+        $fa = fn ($n) => \App\Support\Persian::toPersian((string) $n);
+        $work = collect($columns)->whereNotIn('key', ['bought', 'lost']);
+        $outcomes = collect($columns)->whereIn('key', ['bought', 'lost']);
+        $cfg = [
+            'columns' => collect($columns)->map(fn ($c) => ['key' => $c['key'], 'label' => $c['label']])->values()->all(),
+            'empty' => 'داده‌ای یافت نشد.',
+            'lockClosed' => \App\Services\Leads\AgentBoardService::WHY_CLOSED,
+            'needDate' => 'تاریخ یاداوری را وارد کنید',
+            'needReason' => 'دوره و دلیل را انتخاب کنید',
+            'needNote' => 'عنوان و متن یادداشت را وارد کنید',
+            'needTemplate' => 'یک الگو را انتخاب کنید',
+            'badCode' => 'کد تخفیف فقط شامل حروف انگلیسی، عدد، خط تیره و زیرخط (۲ تا ۳۰ نویسه) باشد.',
+            'smsOn' => 'پیامک',
+            'labels' => \App\Services\Sms\SmsPlaceholders::labels(),
+        ];
+        // Icons are defined ONCE here and referenced by every card (<use>), instead of 4 inline SVGs per card.
+        $icons = [];
+        foreach (['arrows-right-left' => 'move', 'identification' => 'file', 'pencil-square' => 'note', 'phone' => 'call', 'chat-bubble-left' => 'sms', 'lock-closed' => 'lock', 'magnifying-glass' => 'search'] as $file => $id) {
+            $svg = @file_get_contents(base_path("vendor/blade-ui-kit/blade-heroicons/resources/svg/m-{$file}.svg"));
+            if ($svg !== false && preg_match('/<svg[^>]*>(.*)<\/svg>/s', $svg, $m)) {
+                $icons[$id] = trim($m[1]);
+            }
+        }
+    @endphp
 
-    <div class="mt-6 overflow-x-auto">
-        <table class="w-full text-sm">
-            <thead>
-            <tr class="border-b border-gray-200 text-right dark:border-gray-700">
-                <th class="px-3 py-2">#</th>
-                <th class="px-3 py-2">نام</th>
-                <th class="px-3 py-2">شماره</th>
-                <th class="px-3 py-2">نوع انتقال</th>
-                <th class="px-3 py-2">توضیحات</th>
-                <th class="px-3 py-2">تاریخ ارجاع</th>
-                <th class="px-3 py-2">عملیات</th>
-            </tr>
-            </thead>
-            <tbody>
-            @forelse ($rows as $row)
-                <tr class="border-b border-gray-100 dark:border-gray-800" wire:key="ref-{{ $row['id'] }}">
-                    <td class="px-3 py-2">{{ $row['id'] }}</td>
-                    <td class="px-3 py-2">
-                        @if ($row['has_customer'])
-                            <a href="{{ $row['customer_url'] }}" class="text-primary-600 underline">{{ $row['name'] ?? 'نامشخص' }}</a>
-                        @else
-                            <a href="{{ $row['register_url'] }}" class="text-gray-500 underline">ناشناس</a>
-                        @endif
-                    </td>
-                    <td class="px-3 py-2" dir="ltr">{{ $row['phone'] }}</td>
-                    <td class="px-3 py-2">
-                        <span class="rounded px-2 py-1 text-xs font-bold" style="background: {{ $row['badge_color'] }}; color: {{ $row['badge_text'] }}">
-                            {{ $row['lead_type_label'] }}
-                        </span>
-                        @if ($row['commission'] !== null)
-                            <span class="ml-1 rounded bg-gray-100 px-2 py-1 text-xs dark:bg-gray-800" title="منبع: {{ $row['lead_type_label'] }}">
-                                پورسانت {{ \App\Support\Persian::toPersian($row['commission']) }}٪
-                            </span>
-                        @endif
-                        <div class="mt-1 text-xs text-gray-500">
-                            @if ($row['first_tag'])
-                                اولین تعامل: {{ $row['first_tag']['label'] }} · {{ \App\Support\Jalali::format($row['first_tag']['at']) }}
-                                @if ($row['first_tag']['inferred']) (بازسازی‌شده از سوابق قبل از ارجاع) @endif
-                                @if ($row['latest_tag'])
-                                    · تعامل مجدد: {{ $row['latest_tag']['label'] }} · {{ \App\Support\Jalali::format($row['latest_tag']['at']) }}
-                                @endif
-                                @if ($row['trigger']) · منبع ارجاع: {{ $row['trigger'] }} @endif
-                            @else
-                                (سابقه تعامل ثبت‌شده‌ای پیدا نشد)
-                            @endif
-                        </div>
-                    </td>
-                    <td class="px-3 py-2">{{ $row['description'] ?? '-' }}</td>
-                    <td class="px-3 py-2">{{ \App\Support\Jalali::format($row['referred_at']) }}</td>
-                    <td class="px-3 py-2">
-                        <div class="flex flex-wrap gap-1">
-                            <x-filament::button size="xs" color="danger" wire:click="openReject({{ $row['id'] }})">عدم خرید</x-filament::button>
-                            <x-filament::button size="xs" wire:click="openSms({{ $row['id'] }}, 1)">ارسال پیام</x-filament::button>
-                            <x-filament::button size="xs" color="gray" wire:click="dial('{{ $row['phone'] }}')">تماس</x-filament::button>
-                            @unless ($row['has_customer'])
-                                <a href="{{ $row['register_url'] }}" class="fi-btn fi-btn-size-xs rounded bg-gray-500 px-2 py-1 text-white">ثبت کاربر</a>
-                            @endunless
-                        </div>
-                    </td>
-                </tr>
-            @empty
-                <tr><td colspan="7" class="px-3 py-4 text-center text-gray-500">ارجاع بازی برای شما ثبت نشده است</td></tr>
-            @endforelse
-            </tbody>
-        </table>
-    </div>
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+        @foreach ($icons as $id => $inner)
+            <symbol id="ic-{{ $id }}" viewBox="0 0 20 20" fill="currentColor">{!! $inner !!}</symbol>
+        @endforeach
+    </svg>
 
-    {{-- عدم خرید dialog --}}
-    <x-filament::modal wire:model="reject_id" :close-button="false">
-        <x-slot name="heading">عدم خرید</x-slot>
-        <x-filament::label>دوره</x-filament::label>
-        <select wire:model="reject_course" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
-            <option value="">— انتخاب کنید —</option>
-            <option value="62,63,64">اپلیکیشن</option>
-            <option value="26">دوره کریپتو پامپ</option>
-            <option value="48">دوره غیرحضوری دکس</option>
-            <option value="60">وبینار</option>
-        </select>
-        <x-filament::label class="mt-3">دلیل</x-filament::label>
-        <select wire:model="reject_reason" class="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700">
-            <option value="">— انتخاب کنید —</option>
-            @foreach (['قبلا خرید انجام داده اند', 'شماره اشتباه', 'عدم صلاحیت', 'عدم پاسخگویی', 'نیاز به دوره ای ندارد', 'ارتباط با ایجنت دیگر', 'ارائه مستندات خرید با خط دیگر'] as $reason)
-                <option value="{{ $reason }}">{{ $reason }}</option>
+    <div class="agb-root" x-data="agentBoard(@js($cfg))" x-on:keydown.escape.window="menu = null">
+        {{-- Toolbar: one row --}}
+        <div class="agb-bar">
+            <div class="agb-seg" role="group" aria-label="بازه">
+                @foreach (['today' => 'امروز', 'week' => 'این هفته', 'all' => 'همه'] as $k => $label)
+                    <button type="button" wire:click="$set('period', '{{ $k }}')" @class(['is-on' => $period === $k]) aria-pressed="{{ $period === $k ? 'true' : 'false' }}">{{ $label }}</button>
+                @endforeach
+            </div>
+            <button type="button" wire:click="$toggle('due_only')" @class(['agb-due', 'is-on' => $due_only, 'has-due' => $due > 0]) aria-pressed="{{ $due_only ? 'true' : 'false' }}">
+                پیگیری‌های امروز <b>{{ $fa($due) }}</b>
+            </button>
+            <label class="agb-search">
+                <svg class="agb-ic"><use href="#ic-search"/></svg>
+                <input type="search" wire:model.live.debounce.500ms="search" placeholder="جستجوی شماره یا نام" aria-label="جستجوی شماره یا نام">
+            </label>
+            <button type="button" class="agb-why" x-on:click="$dispatch('open-modal', { id: 'board-rules' })">چرا نمی‌توانم این کارت را جابه‌جا کنم؟</button>
+        </div>
+
+        {{-- The board: one set of drag handlers for every card --}}
+        <div class="agb" :class="{ 'is-dragging': drag }"
+             x-on:dragstart="start($event)" x-on:dragend="end()" x-on:dragover="hover($event)" x-on:drop="drop($event)" x-on:click="click($event)">
+            <div class="agb-work">
+                @foreach ($work as $column)
+                    @include('filament.agent.pages.partials.board-column', ['column' => $column, 'compact' => false])
+                @endforeach
+            </div>
+            <div class="agb-rail">
+                @foreach ($outcomes as $column)
+                    @include('filament.agent.pages.partials.board-column', ['column' => $column, 'compact' => true])
+                @endforeach
+            </div>
+        </div>
+
+        {{-- One shared «انتقال به» menu for every card --}}
+        <div class="agb-menu" x-show="menu" x-cloak x-transition.opacity.duration.100ms
+             :style="menu ? `top:${menu.top}px; right:${menu.right}px` : ''" x-on:click.outside="menu = null" role="menu">
+            @foreach ($cfg['columns'] as $c)
+                @continue($c['key'] === 'bought')
+                <button type="button" role="menuitem" x-show="allowed('{{ $c['key'] }}')" x-on:click="pick('{{ $c['key'] }}')">{{ $c['label'] }}</button>
             @endforeach
-        </select>
-        <x-slot name="footer">
-            <div class="flex gap-2">
-                <x-filament::button wire:click="confirmReject" color="danger">ثبت عدم خرید</x-filament::button>
-                <x-filament::button wire:click="$set('reject_id', null)" color="gray">انصراف</x-filament::button>
-            </div>
-        </x-slot>
-    </x-filament::modal>
+        </div>
 
-    {{-- SMS dialog (server handler per 11 #11) --}}
-    <x-filament::modal wire:model="sms_id">
-        <x-slot name="heading">ارسال پیام به کاربر</x-slot>
-        <textarea wire:model.live="sms_text" rows="5"
-                  class="w-full rounded-lg border border-gray-300 px-3 py-2 dark:bg-gray-900 dark:border-gray-700"></textarea>
-        <div class="mt-1 text-xs text-gray-500">
-            {{ $sms_text !== '' ? mb_strlen($sms_text) : 0 }} کاراکتر — {{ \App\Support\Persian::toPersian((string) $sms_parts) }} بخش پیامک
-        </div>
-        <div class="mt-3 flex flex-wrap gap-1">
-            @if ($sms_id)
-                <x-filament::button size="xs" wire:click="openSms({{ $sms_id }}, 1)">ویدیو معرفی</x-filament::button>
-                <x-filament::button size="xs" wire:click="openSms({{ $sms_id }}, 3)">تماس بی‌پاسخ</x-filament::button>
-            @endif
-        </div>
-        <x-slot name="footer">
-            <div class="flex gap-2">
-                <x-filament::button wire:click="sendSms">ارسال</x-filament::button>
-                <x-filament::button wire:click="$set('sms_id', null)" color="gray">انصراف</x-filament::button>
+        {{-- پیگیری مجدد --}}
+        <x-filament::modal id="board-follow" width="sm" :close-button="false">
+            <x-slot name="heading">پیگیری مجدد</x-slot>
+            <label class="agb-lbl" for="board-follow-at">تاریخ یاداوری</label>
+            <x-jalali-date :time="true" x-model="dlg.at" id="board-follow-at" class="agb-field" />
+            <p class="agb-err" x-show="dlg.err" x-text="dlg.err"></p>
+            <x-slot name="footer">
+                <div class="flex gap-2">
+                    <x-filament::button x-on:click="saveFollow()" x-bind:disabled="busy">ثبت وضعیت یادآوری</x-filament::button>
+                    <x-filament::button color="gray" x-on:click="shut('follow')">انصراف</x-filament::button>
+                </div>
+            </x-slot>
+        </x-filament::modal>
+
+        {{-- عدم خرید --}}
+        <x-filament::modal id="board-reject" :close-button="false">
+            <x-slot name="heading">عدم خرید</x-slot>
+            <label class="agb-lbl" for="board-reject-course">دوره</label>
+            <select id="board-reject-course" x-model="dlg.course" class="agb-field">
+                <option value="">— انتخاب کنید —</option>
+                @foreach (\App\Models\CrmCodeList::labels('reject_course') as $code => $label)
+                    <option value="{{ $code }}">{{ $label }}</option>
+                @endforeach
+            </select>
+            <label class="agb-lbl" for="board-reject-reason">دلیل</label>
+            <select id="board-reject-reason" x-model="dlg.reason" class="agb-field">
+                <option value="">— انتخاب کنید —</option>
+                @foreach (\App\Models\CrmCodeList::labels('reject_reason') as $code => $label)
+                    <option value="{{ $code }}">{{ $label }}</option>
+                @endforeach
+            </select>
+            <p class="agb-err" x-show="dlg.err" x-text="dlg.err"></p>
+            <x-slot name="footer">
+                <div class="flex gap-2">
+                    <x-filament::button color="danger" x-on:click="saveReject()" x-bind:disabled="busy">ثبت عدم خرید</x-filament::button>
+                    <x-filament::button color="gray" x-on:click="shut('reject')">انصراف</x-filament::button>
+                </div>
+            </x-slot>
+        </x-filament::modal>
+
+        {{-- یادداشت --}}
+        <x-filament::modal id="board-note" :close-button="false">
+            <x-slot name="heading">افزودن یادداشت</x-slot>
+            <x-lead-notes />
+            <label class="agb-lbl" for="board-note-subject">عنوان</label>
+            <input id="board-note-subject" type="text" maxlength="255" x-model="dlg.subject" class="agb-field">
+            <label class="agb-lbl" for="board-note-content">متن یادداشت</label>
+            <textarea id="board-note-content" rows="4" x-model="dlg.content" class="agb-field"></textarea>
+            <p class="agb-err" x-show="dlg.err" x-text="dlg.err"></p>
+            <x-slot name="footer">
+                <div class="flex gap-2">
+                    <x-filament::button x-on:click="saveNote()" x-bind:disabled="busy">ثبت</x-filament::button>
+                    <x-filament::button color="gray" x-on:click="shut('note')">انصراف</x-filament::button>
+                </div>
+            </x-slot>
+        </x-filament::modal>
+
+        @if ($sms)
+        {{-- ارسال پیام: the agent only picks an approved template; the preview is read-only --}}
+        <x-filament::modal id="board-sms" :close-button="false">
+            <x-slot name="heading">ارسال پیام</x-slot>
+            <p x-show="dlg.loading" class="agb-empty">در حال بارگذاری...</p>
+            <p class="agb-err" x-show="dlg.sms && !dlg.sms.can" x-text="dlg.sms && dlg.sms.why"></p>
+            <div class="agb-tpls" role="radiogroup" aria-label="الگوی پیام" x-on:change="dlg.err = ''" x-show="dlg.sms && dlg.sms.can" x-cloak>
+                <template x-for="t in (dlg.sms ? dlg.sms.templates : [])" :key="t.id">
+                    <label class="agb-tpl" :class="{ 'is-on': dlg.tid === t.id }">
+                        <input type="radio" name="board-sms-tpl" :value="t.id" x-model.number="dlg.tid">
+                        <span class="agb-tpl-body">
+                            <b x-text="t.title"></b>
+                            <span class="agb-tpl-text" x-text="smsText(t)"></span>
+                            <small x-text="fa(smsParts(smsText(t))) + ' پارت'"></small>
+                        </span>
+                    </label>
+                </template>
+                <p class="agb-empty" x-show="dlg.sms && dlg.sms.can && !dlg.sms.templates.length">داده‌ای یافت نشد.</p>
             </div>
-        </x-slot>
-    </x-filament::modal>
+            <template x-if="smsNeedsCode()">
+                <div>
+                    <label class="agb-lbl" for="board-sms-code">کد تخفیف</label>
+                    <input id="board-sms-code" type="text" dir="ltr" maxlength="30" autocomplete="off" list="board-sms-codes" x-model="dlg.code" x-on:input="dlg.err = ''" class="agb-field">
+                    <datalist id="board-sms-codes"><template x-for="c in dlg.sms.suggestions" :key="c"><option :value="c"></option></template></datalist>
+                </div>
+            </template>
+            <p class="agb-err" x-show="dlg.err" x-text="dlg.err"></p>
+            <x-slot name="footer">
+                <div class="flex gap-2">
+                    <x-filament::button x-on:click="sendSms()" x-bind:disabled="busy || !dlg.tid">ارسال</x-filament::button>
+                    <x-filament::button color="gray" x-on:click="shut('sms')">انصراف</x-filament::button>
+                </div>
+            </x-slot>
+        </x-filament::modal>
+        @endif
+
+        {{-- چرا نمی‌توانم این کارت را جابه‌جا کنم؟ --}}
+        <x-filament::modal id="board-rules" width="md">
+            <x-slot name="heading">چرا نمی‌توانم این کارت را جابه‌جا کنم؟</x-slot>
+            <ul class="agb-rules">
+                <li>ستون «خرید» فقط با پرداخت فاکتور با کد شما پر می‌شود؛ کارت را به آن نمی‌توان کشید.</li>
+                <li>کارت‌های «خرید» و «عدم خرید» بسته‌اند و جابه‌جا نمی‌شوند.</li>
+                <li>«شماره ها» را نمی‌توان به «تماس گرفته نشده»، «در انتظار پرداخت» یا «عدم خرید» برد.</li>
+                <li>«در انتظار پرداخت»: با پرداخت فاکتور با کد شما به «خرید» می‌رود و اگر ۱۴ روز پرداخت نشود به «تماس گرفته نشده» برمی‌گردد.</li>
+                <li>کارت ایجنت دیگر را نمی‌توان جابه‌جا کرد.</li>
+                <li>برای «عدم خرید» دوره و دلیل ثبت می‌شود.</li>
+            </ul>
+        </x-filament::modal>
+    </div>
 </x-filament-panels::page>

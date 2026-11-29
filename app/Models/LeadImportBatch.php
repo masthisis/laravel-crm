@@ -12,6 +12,12 @@ class LeadImportBatch extends Model
         'source_id',
         'file_name',
         'format',
+        'status',
+        'row_offset',
+        'stored_path',
+        'mapping',
+        'extra',
+        'last_error',
         'file_hash',
         'total',
         'inserted',
@@ -26,6 +32,8 @@ class LeadImportBatch extends Model
     {
         return [
             'errors' => 'array',
+            'mapping' => 'array',
+            'extra' => 'array',
         ];
     }
 

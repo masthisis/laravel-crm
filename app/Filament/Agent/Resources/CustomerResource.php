@@ -3,52 +3,34 @@
 namespace App\Filament\Agent\Resources;
 
 use App\Filament\Admin\Resources\CustomerResource as AdminCustomerResource;
+use App\Filament\Agent\Pages\CustomerFile;
 use App\Filament\Agent\Resources\CustomerResource\Pages;
 use App\Models\Customer;
-use Filament\Forms\Form;
-use Filament\Resources\Resource;
-use Filament\Tables;
-use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Builder;
 
-/**
- * Read-only customer lookup for agents — the "customer 360"
- * page they open before making a call.
- */
-class CustomerResource extends Resource
+/** The agent's own customers: same list, scoped to the logged-in owner. */
+class CustomerResource extends AdminCustomerResource
 {
-    protected static ?string $model = Customer::class;
+    protected static ?int $navigationSort = 4;
 
-    protected static ?string $navigationIcon = 'heroicon-o-phone-arrow-up-right';
-
-    protected static ?string $navigationGroup = 'Customers';
-
-    protected static ?int $navigationSort = 1;
-
-    public static function form(Form $form): Form
+    public static function getEloquentQuery(): Builder
     {
-        return AdminCustomerResource::form($form);
+        return parent::getEloquentQuery()
+            ->whereHas('leadContacts', fn (Builder $c) => $c->where('owner_operator_id', auth()->id()));
     }
 
-    public static function table(Table $table): Table
+    protected static function fileUrl(Customer $record): string
     {
-        return $table
-            ->columns([
-                Tables\Columns\TextColumn::make('name')->searchable(),
-                Tables\Columns\TextColumn::make('phone')->searchable(),
-                Tables\Columns\TextColumn::make('email')->searchable(),
-                Tables\Columns\TextColumn::make('orders_count')->counts('orders')->label('Purchases'),
-                Tables\Columns\TextColumn::make('subscriptions_count')->counts('subscriptions')->label('Subscriptions'),
-            ])
-            ->actions([
-                Tables\Actions\ViewAction::make(),
-            ]);
+        return CustomerFile::getUrl(['user' => $record->id]);
+    }
+
+    protected static function ownerFilters(): array
+    {
+        return [];
     }
 
     public static function getPages(): array
     {
-        return [
-            'index' => Pages\ListAgentCustomers::route('/'),
-            'view' => Pages\ViewAgentCustomer::route('/{record}'),
-        ];
+        return ['index' => Pages\ListCustomers::route('/')];
     }
 }

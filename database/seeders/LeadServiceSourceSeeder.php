@@ -6,8 +6,8 @@ use App\Models\LeadSource;
 use Illuminate\Database\Seeder;
 
 /**
- * System lead sources (spec 05 §2): one tab per form family, the UTM /
- * organic / unpaid-invoice live sources and the four system segments,
+ * System lead sources (spec 05 §2): one per legacy form family. Leads
+ * come only from these sources, imports and «لید جدید»,
  * each with its default CRM lead_type, badge and facet fields.
  */
 class LeadServiceSourceSeeder extends Seeder
@@ -128,104 +128,28 @@ class LeadServiceSourceSeeder extends Seeder
                 'config' => ['facets' => ['category', 'call_status']],
             ],
             [
-                'slug' => 'utm',
-                'name' => 'UTM و کمپین‌ها',
-                'type' => 'api',
-                'color' => '#7C3AED',
+                // W13 /consult/form (spec 02, 03 §4: new source, polled — not hooked in legacy)
+                'slug' => 'authexchange',
+                'name' => 'احراز هویت در صرافی',
+                'type' => 'webhook',
+                'color' => '#0EA5E9',
                 'kind' => LeadSource::KIND_SYSTEM,
-                'driver' => LeadSource::DRIVER_UTM,
+                'driver' => LeadSource::DRIVER_STORED,
                 'crm_lead_type' => 'lead_from_admin',
-                'sort' => 90,
+                'sort' => 85,
+                'config' => ['facets' => ['status']],
             ],
             [
-                'slug' => 'organic',
-                'name' => 'ورودی‌های ارگانیک',
-                'type' => 'api',
-                'color' => '#22C55E',
-                'kind' => LeadSource::KIND_SYSTEM,
-                'driver' => LeadSource::DRIVER_ORGANIC,
-                'crm_lead_type' => 'app_moshavare',
-                'sort' => 100,
-            ],
-            [
-                'slug' => 'unpaid_invoices',
-                'name' => 'فاکتورهای پرداخت‌نشده',
+                // Identified visits of the UTM links admins build in the dashboard (utm_link.origin = 'dashboard').
+                'slug' => 'utm_link',
+                'name' => 'لینک UTM',
                 'type' => 'database_sync',
-                'color' => '#DC2626',
+                'color' => '#D946EF',
                 'kind' => LeadSource::KIND_SYSTEM,
-                'driver' => LeadSource::DRIVER_INVOICES,
-                'crm_lead_type' => 'unpaid_invoice',
-                'sort' => 110,
-            ],
-            [
-                'slug' => 'app_not_pay',
-                'name' => 'پرداخت نشده‌های اپ',
-                'type' => 'manual',
-                'color' => '#B91C1C',
-                'kind' => LeadSource::KIND_SEGMENT,
-                'driver' => LeadSource::DRIVER_SEGMENT,
-                'crm_lead_type' => 'app_not_pay',
-                'sort' => 200,
-                'config' => ['segment' => [
-                    'match' => 'all',
-                    'rules' => [
-                        ['criterion' => 'order', 'params' => ['status' => 'unpaid', 'product_group' => ['app'], 'last_days' => 30]],
-                        ['criterion' => 'order', 'negate' => true, 'params' => ['status' => 'paid', 'product_group' => ['app']]],
-                    ],
-                ]],
-            ],
-            [
-                'slug' => 'app_not_have',
-                'name' => 'مشتریانی که اپ ندارند',
-                'type' => 'manual',
-                'color' => '#7C2D12',
-                'kind' => LeadSource::KIND_SEGMENT,
-                'driver' => LeadSource::DRIVER_SEGMENT,
-                'crm_lead_type' => 'app_not_have',
-                'sort' => 210,
-                'config' => ['segment' => [
-                    'match' => 'all',
-                    'rules' => [
-                        ['criterion' => 'order', 'params' => ['status' => 'any']],
-                        ['criterion' => 'order', 'negate' => true, 'params' => ['status' => 'any', 'product_group' => ['app']]],
-                        ['criterion' => 'assigned', 'negate' => true, 'params' => ['crm_lead_type' => 'app_not_have']],
-                    ],
-                ]],
-            ],
-            [
-                'slug' => 'active_latest_lead',
-                'name' => 'فعال دو ماه اخیر بدون اپ',
-                'type' => 'manual',
-                'color' => '#0F766E',
-                'kind' => LeadSource::KIND_SEGMENT,
-                'driver' => LeadSource::DRIVER_SEGMENT,
-                'crm_lead_type' => 'active_latest_lead',
-                'sort' => 220,
-                'config' => ['segment' => [
-                    'match' => 'all',
-                    'rules' => [
-                        ['criterion' => 'last_login', 'params' => ['within_days' => 60]],
-                        ['criterion' => 'order', 'params' => ['status' => 'paid']],
-                        ['criterion' => 'order', 'negate' => true, 'params' => ['status' => 'paid', 'products' => [60, 62, 63, 64]]],
-                        ['criterion' => 'assigned', 'negate' => true, 'params' => ['crm_lead_type' => 'active_latest_lead']],
-                    ],
-                ]],
-            ],
-            [
-                'slug' => 'app_users_lead',
-                'name' => 'تمدید اشتراک اپ',
-                'type' => 'manual',
-                'color' => '#4D7C0F',
-                'kind' => LeadSource::KIND_SEGMENT,
-                'driver' => LeadSource::DRIVER_SEGMENT,
-                'crm_lead_type' => 'app_users_lead',
-                'sort' => 230,
-                'config' => ['segment' => [
-                    'match' => 'all',
-                    'rules' => [
-                        ['criterion' => 'subscription', 'params' => ['ends_from_days' => 0, 'ends_to_days' => 30]],
-                    ],
-                ]],
+                'driver' => LeadSource::DRIVER_STORED,
+                'crm_lead_type' => 'utm_link',
+                'sort' => 90,
+                'config' => ['facets' => ['link_id', 'utm_source', 'utm_campaign', 'identification_type']],
             ],
         ];
     }

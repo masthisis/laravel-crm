@@ -9,7 +9,7 @@ ROLE="${CONTAINER_ROLE:-app}"
 if [ "${WAIT_FOR_DB:-false}" = "true" ]; then
     echo "Waiting for database (${DB_CONNECTION:-pgsql})..."
     attempts=0
-    until php artisan db:monitor --connection="${DB_CONNECTION:-pgsql}" >/dev/null 2>&1; do
+    until php artisan db:monitor --databases="${DB_CONNECTION:-pgsql}" >/dev/null 2>&1; do
         attempts=$((attempts + 1))
         if [ "$attempts" -ge 30 ]; then
             echo "Database not reachable after 30 attempts. Aborting." >&2
@@ -63,6 +63,10 @@ case "$ROLE" in
         ;;
     scheduler)
         exec php artisan schedule:work
+        ;;
+    reverb)
+        # WebSocket server for live in-app notifications (Laravel Reverb)
+        exec php artisan reverb:start --host=0.0.0.0 --port="${REVERB_SERVER_PORT:-8080}"
         ;;
     *)
         exec "$@"

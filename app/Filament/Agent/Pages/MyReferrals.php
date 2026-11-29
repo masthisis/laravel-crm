@@ -2,30 +2,34 @@
 
 namespace App\Filament\Agent\Pages;
 
+use App\Models\CrmCodeList;
+use App\Models\CrmOncall;
 use App\Models\CrmReferral;
-use App\Models\CrmSmsMessage;
 use App\Models\Customer;
 use App\Models\LeadContact;
-use App\Services\Leads\EngagementService;
+use App\Services\Customers\CustomerIdentityResolver;
+use App\Services\Leads\AgentBoardService;
 use App\Services\Leads\ReferralService;
 use App\Services\Phone\PbxService;
 use App\Services\Phone\WorkspaceService;
+use App\Services\Sms\SmsService;
 use App\Support\Jalali;
 use App\Support\Persian;
+use App\Support\PhoneNormalizer;
+use Filament\Notifications\Notification;
 use Filament\Pages\Page;
+use Filament\Support\Enums\MaxWidth;
 use Illuminate\Support\Carbon;
+use Livewire\Attributes\Renderless;
 
 /**
- * «ارجاع روز» — the operator's main work queue (spec 04 §3.5): the
- * latest open referral per phone for my extension, with lead-type
- * badges, engagement tags and the commission badge. Date and phone
- * filters are actually applied (bug 11 #9 fixed).
+ * «ارجاع روز» — the agent's work board (kanban): open referrals and
+ * «شماره ها» rows by stage, «خرید» derived from paid invoices, «عدم خرید»
+ * through the reject dialog (spec 04 §3.5). Data: AgentBoardService.
  */
 class MyReferrals extends Page
 {
     protected static ?string $navigationIcon = 'heroicon-o-inbox-arrow-down';
-
-    protected static ?string $navigationGroup = 'کارتابل فروش';
 
     protected static ?string $title = 'ارجاع روز';
 
@@ -33,199 +37,275 @@ class MyReferrals extends Page
 
     protected static string $view = 'filament.agent.pages.my-referrals';
 
-    public ?string $date_start = null;
+    /** Board filters. */
+    public string $period = 'all'; // today | week | all
 
-    public ?string $date_end = null;
+    public string $search = '';
 
-    public ?string $phone = null;
+    public bool $due_only = false;
 
-    public array $rows = [];
+    /** @var list<string> columns whose cap is lifted («نمایش همه») */
+    public array $expanded = [];
 
-    /** «عدم خرید» dialog state (course + reason, per 04 §3.5). */
-    public ?int $reject_id = null;
-
-    public string $reject_course = '';
-
-    public string $reject_reason = '';
-
-    /** SMS dialog state. */
-    public ?int $sms_id = null;
-
-    public string $sms_text = '';
-
-    public int $sms_parts = 1;
-
-    public function mount(): void
+    /** The board uses the whole screen: four work columns plus a rail need the room. */
+    public function getMaxContentWidth(): MaxWidth|string|null
     {
-        $this->date_start = now()->subDays(30)->toDateString();
-        $this->date_end = now()->toDateString();
-        $this->loadRows();
+        return MaxWidth::Full;
     }
 
-    public function loadRows(): void
+    protected function getViewData(): array
+    {
+        return app(AgentBoardService::class)->board(auth()->user(), $this->period, $this->search, $this->due_only, $this->expanded);
+    }
+
+    public function expand(string $key): void
+    {
+        $this->expanded[] = $key;
+    }
+
+    /** My open referral only (ownership = my extension). */
+    private function myReferral(int $id): ?CrmReferral
     {
         $exten = auth()->user()->operatorCode();
-        if ($exten === null) {
-            $this->rows = [];
 
-            return;
-        }
-
-        // Latest open referral per phone for my extension (ROW_NUMBER semantics).
-        $referrals = CrmReferral::query()
-            ->where('reagent_code', $exten)
-            ->where('status', CrmReferral::STATUS_OPEN)
-            ->whereIn('id', function ($query) use ($exten) {
-                $query->from('crm_referrals')
-                    ->selectRaw('MAX(id)')
-                    ->where('reagent_code', $exten)
-                    ->where('status', CrmReferral::STATUS_OPEN)
-                    ->groupBy('phone');
-            })
-            ->orderByDesc('id')
-            ->limit(200)
-            ->get();
-
-        // Date + search filters — applied for real (bug 11 #9 fixed).
-        if ($this->date_start !== null && $this->date_start !== '') {
-            $start = (Jalali::parse($this->date_start) ?? Carbon::parse($this->date_start))->startOfDay();
-            $referrals = $referrals->filter(static fn (CrmReferral $r) => $r->referred_at !== null && $r->referred_at->gte($start));
-        }
-
-        if ($this->date_end !== null && $this->date_end !== '') {
-            $end = (Jalali::parse($this->date_end) ?? Carbon::parse($this->date_end))->endOfDay();
-            $referrals = $referrals->filter(static fn (CrmReferral $r) => $r->referred_at !== null && $r->referred_at->lte($end));
-        }
-
-        if ($this->phone !== null && $this->phone !== '') {
-            $needle = (string) Persian::digits($this->phone);
-            $referrals = $referrals->filter(static fn ($r) => str_contains($r->phone, $needle));
-        }
-
-        $engagement = app(EngagementService::class);
-
-        $this->rows = $referrals->map(function (CrmReferral $referral) use ($engagement) {
-            $contact = LeadContact::query()->where('phone', $referral->phone)->first();
-            $customer = $contact?->customer_id !== null ? Customer::find($contact->customer_id) : null;
-            $source = $referral->source;
-            $context = $referral->context;
-            $tags = $contact !== null ? $engagement->profile($contact) : ['first' => null, 'latest' => null];
-
-            return [
-                'id' => $referral->id,
-                'phone' => $referral->phone,
-                'name' => $referral->name ?? $contact?->name,
-                'has_customer' => $customer !== null,
-                'customer_url' => $customer !== null ? '/agent/customers/'.$customer->id : null,
-                'register_url' => '/agent/register/'.$referral->phone,
-                'lead_type_label' => $source !== null ? $source->name : self::leadTypeLabel($referral->lead_type),
-                'badge_color' => $source !== null ? $source->color : '#64748B',
-                'badge_text' => $source !== null ? $source->badgeTextColor() : '#fff',
-                'commission' => $source !== null ? $source->commission_percent : null,
-                'description' => $referral->description,
-                'referred_at' => $referral->referred_at,
-                'first_tag' => $context?->first_label !== null
-                    ? ['label' => $context->first_label, 'at' => $context->first_at, 'inferred' => $context->status === 'inferred']
-                    : ($tags['first'] !== null ? ['label' => $tags['first']['label'], 'at' => $tags['first']['at'], 'inferred' => false] : null),
-                'latest_tag' => $context?->latest_label !== null
-                    ? ['label' => $context->latest_label, 'at' => $context->latest_at]
-                    : ($tags['latest'] !== null ? ['label' => $tags['latest']['label'], 'at' => $tags['latest']['at']] : null),
-                'trigger' => $context?->trigger_label,
-            ];
-        })->values()->all();
+        return $exten === null ? null : CrmReferral::query()->whereKey($id)->where('reagent_code', $exten)->where('status', CrmReferral::STATUS_OPEN)->first();
     }
 
-    /** Hard-coded lead-type badges (04 §3.5). */
-    public static function leadTypeLabel(string $leadType): string
+    private function myOncall(int $id): ?CrmOncall
     {
-        return match ($leadType) {
-            'app_moshavare' => 'درخواست مشاوره اپلیکیشن',
-            'app_not_pay' => 'پرداخت نشده اپلیکیشن',
-            'app_not_have' => 'اپلیکیشن ندارند',
-            'cryptopumpt_link' => 'کریپتو پامپ',
-            'lead_webinar' => 'وبینار',
-            'lead_from_admin' => 'ثبت شده توسط ادمین',
-            'active_latest_lead' => '۲ ماه گذشته روی سایت اکتیو بودن',
-            'app_users_lead' => 'لید تمدید کاربران',
-            'unpaid_invoice' => 'فاکتور پرداخت‌نشده',
-            'dex_gheyrehozoori' => 'دکس غیرحضوری',
-            default => $leadType,
-        };
+        return CrmOncall::query()->whereKey($id)->where('operator_id', auth()->id())->first();
     }
 
-    /** Open the «عدم خرید» dialog. */
-    public function openReject(int $referralId): void
+    /** @return array{ok: false} */
+    private function refuse(string $why): array
     {
-        $this->reject_id = $referralId;
-        $this->reject_course = '';
-        $this->reject_reason = '';
+        Notification::make()->title($why)->danger()->send();
+
+        return ['ok' => false];
+    }
+
+    /**
+     * Move a card to a stage column (drag or the «انتقال به» menu). Renderless: the browser moves the card
+     * itself and this only validates and saves, so a drag costs a few hundred bytes instead of a board re-render.
+     * Every refusal says why (notification) and returns ok = false; ask = follow|reject means the browser must
+     * collect the date / the reason first.
+     *
+     * @return array{ok: bool, ask?: string, meta?: ?string}
+     */
+    #[Renderless]
+    public function moveCard(string $type, int $id, string $stage): array
+    {
+        $board = app(AgentBoardService::class);
+        if ($type === 'referral') {
+            $exten = auth()->user()->operatorCode();
+            $any = $exten === null ? null : CrmReferral::query()->whereKey($id)->where('reagent_code', $exten)->first();
+            if ($any !== null && $any->status !== CrmReferral::STATUS_OPEN) {
+                return $this->refuse(AgentBoardService::WHY_CLOSED);
+            }
+            if ($any !== null && $board->isBought(auth()->user(), $id)) {
+                return $this->refuse(AgentBoardService::WHY_BOUGHT);
+            }
+        }
+
+        $card = $type === 'oncall' ? $this->myOncall($id) : ($type === 'referral' ? $this->myReferral($id) : null);
+        if ($card === null) {
+            return $this->refuse('این مورد به شما اختصاص داده نشده است');
+        }
+
+        if ($stage === AgentBoardService::BOUGHT) {
+            return $this->refuse(AgentBoardService::WHY_BOUGHT_COLUMN);
+        }
+
+        if ($type === 'oncall' && in_array($stage, [AgentBoardService::NONE, AgentBoardService::LOST], true)) {
+            return $this->refuse(AgentBoardService::WHY_ONCALL);
+        }
+
+        if ($type === 'oncall' && $stage === AgentBoardService::WAITING) {
+            return $this->refuse(AgentBoardService::WHY_ONCALL_WAIT);
+        }
+
+        if ($stage === AgentBoardService::LOST) {
+            return ['ok' => false, 'ask' => 'reject'];
+        }
+
+        if (! in_array($stage, $board->movableKeys(), true)) {
+            return $this->refuse('انتقال به این ستون ممکن نیست');
+        }
+
+        if ($type === 'referral' && (int) $stage === AgentBoardService::followUpStage()) {
+            return ['ok' => false, 'ask' => 'follow'];
+        }
+
+        if ($type === 'oncall') {
+            app(WorkspaceService::class)->recordOutcome($card, auth()->user(), (int) $stage, '');
+
+            return ['ok' => true, 'meta' => null];
+        }
+
+        $waiting = $stage === AgentBoardService::WAITING;
+        $followUp = $card->follow_up_at;
+        $card->fill(['stage' => $stage === AgentBoardService::NONE ? null : ($waiting ? AgentBoardService::STAGE_WAITING : (int) $stage), 'stage_at' => now(), 'follow_up_at' => null])->save();
+        // The customer reminder saveFollowUp() wrote with this follow-up goes with it, or it would still fire.
+        if ($followUp !== null && ($customerId = $card->contact?->customer_id) !== null) {
+            Customer::query()->whereKey($customerId)->where('reminder_operator_id', auth()->id())->where('reminder_at', $followUp)->whereNull('reminder_done_at')
+                ->update(['reminder_done_at' => now()]);
+        }
+
+        return ['ok' => true, 'meta' => $waiting ? Persian::toPersian('0').' روز' : null];
+    }
+
+    /** «پیگیری مجدد»: the follow-up date-time is required. */
+    #[Renderless]
+    public function saveFollowUp(int $id, string $at): array
+    {
+        $referral = $this->myReferral($id);
+        if ($referral === null) {
+            return $this->refuse('این مورد به شما اختصاص داده نشده است');
+        }
+        try {
+            // Carbon::parse('') is "now": an empty date must be refused, not saved as a follow-up right now.
+            $when = trim($at) === '' ? throw new \InvalidArgumentException : Carbon::parse($at);
+        } catch (\Throwable) {
+            return $this->refuse('تاریخ یاداوری را وارد کنید');
+        }
+
+        $referral->fill(['stage' => AgentBoardService::followUpStage(), 'stage_at' => now(), 'follow_up_at' => $when])->save();
+
+        $customerId = $referral->contact?->customer_id;
+        if ($customerId !== null) {
+            Customer::query()->whereKey($customerId)->update(['reminder_at' => $when, 'reminder_operator_id' => auth()->id(), 'reminder_done_at' => null, 'reminder_note' => null]);
+        }
+
+        return ['ok' => true, 'meta' => 'پیگیری '.Jalali::format($when, 'Y/m/d H:i'), 'late' => $when->isPast()];
+    }
+
+    #[Renderless]
+    public function saveNote(string $type, int $id, string $subject, string $content): array
+    {
+        $subject = trim($subject);
+        $content = trim($content);
+        if ($subject === '' || $content === '' || mb_strlen($subject) > 255) {
+            return $this->refuse('عنوان و متن یادداشت را وارد کنید');
+        }
+
+        [$phone, $contactId, $referralId] = $this->leadOf($type, $id);
+        if ($phone === null) {
+            return $this->refuse('این مورد به شما اختصاص داده نشده است');
+        }
+
+        $customer = app(CustomerIdentityResolver::class)->ensureForPhone($phone, auth()->id());
+        if ($customer === null) {
+            return $this->refuse('شماره نامعتبر است');
+        }
+
+        app(WorkspaceService::class)->addNote($customer->id, auth()->user(), $subject, $content, leadContactId: $contactId, referralId: $referralId);
+        Notification::make()->title('یادداشت ثبت شد.')->success()->send();
+
+        return ['ok' => true, 'note' => app(WorkspaceService::class)->leadNotes(auth()->user(), $contactId, 1)[0] ?? null];
+    }
+
+    /**
+     * «ارسال پیام» dialog data of one of my open referral cards: templates, my own valid discount codes and the
+     * names the client needs to fill the read-only preview. One small call per card (the browser caches it).
+     *
+     * @return array{templates: list<array<string, mixed>>, suggestions: list<string>, lead: string, agent: array{name: string, code: string}, can: bool, why: string}
+     */
+    #[Renderless]
+    public function smsOptions(string $type, int $id): array
+    {
+        $none = fn (string $why) => ['templates' => [], 'suggestions' => [], 'lead' => '', 'agent' => ['name' => '', 'code' => ''], 'can' => false, 'why' => $why];
+        $sms = app(SmsService::class);
+        if (! $sms->enabled()) {
+            return $none('ارسال پیامک فعال نیست.');
+        }
+        $referral = $this->smsCard($type, $id);
+        if ($referral === null) {
+            return $none('این مورد به شما اختصاص داده نشده است');
+        }
+        $user = auth()->user();
+        $lead = trim(trim((string) $referral->contact?->name).' '.trim((string) $referral->contact?->family)) ?: trim(trim((string) $referral->name).' '.trim((string) $referral->family));
+
+        return [
+            'templates' => $sms->templatesFor($user)->values()->all(),
+            'suggestions' => $sms->discountSuggestions($user),
+            'lead' => $lead,
+            'agent' => ['name' => (string) $user->name, 'code' => (string) $user->operatorCode()],
+            'can' => true,
+            'why' => '',
+        ];
+    }
+
+    /** Only a template id, my card and the typed discount code travel here; the text is never accepted. */
+    #[Renderless]
+    public function sendSms(string $type, int $id, int $templateId, ?string $discountCode = null): array
+    {
+        $referral = $this->smsCard($type, $id);
+        if ($referral === null) {
+            return $this->refuse('این مورد به شما اختصاص داده نشده است');
+        }
+
+        $result = app(SmsService::class)->send(auth()->user(), $templateId, (string) $referral->phone, $referral->id, $discountCode);
+        Notification::make()->title($result['message'])->{$result['ok'] ? 'success' : 'danger'}()->send();
+
+        return $result + ['at' => Jalali::format(now())];
+    }
+
+    /** My open, unbought referral card (SMS is for work in progress, not for closed or oncall cards). */
+    private function smsCard(string $type, int $id): ?CrmReferral
+    {
+        $referral = $type === 'referral' ? $this->myReferral($id) : null;
+
+        return $referral !== null && ! app(AgentBoardService::class)->isBought(auth()->user(), $id) ? $referral : null;
+    }
+
+    /** «یادداشت‌های لید» of one of my cards (own notes for an agent): one small call when the note dialog opens. */
+    #[Renderless]
+    public function leadNotes(string $type, int $id): array
+    {
+        return app(WorkspaceService::class)->leadNotes(auth()->user(), $this->leadOf($type, $id)[1]);
+    }
+
+    /** @return array{0: ?string, 1: ?int, 2: ?int} phone, lead contact id and referral id of one of my cards (phone null = not mine) */
+    private function leadOf(string $type, int $id): array
+    {
+        if ($type === 'oncall') {
+            $phone = $this->myOncall($id)?->phone;
+
+            return [$phone, $phone === null ? null : LeadContact::forPhones([PhoneNormalizer::canonical($phone)])?->id, null];
+        }
+
+        $referral = $this->myReferral($id);
+
+        return [$referral?->phone, $referral?->contact?->id, $referral?->id];
     }
 
     /** «عدم خرید»: close as lost (04 §3.5) with ownership enforced. */
-    public function confirmReject(): void
+    #[Renderless]
+    public function confirmReject(int $id, string $course, string $reason): array
     {
-        if ($this->reject_id === null || $this->reject_course === '' || $this->reject_reason === '') {
-            return;
+        // Only the choices of the editable lists (کدها: reject_course / reject_reason), not free text from the browser.
+        if (! array_key_exists($course, CrmCodeList::entries('reject_course')) || ! array_key_exists($reason, CrmCodeList::entries('reject_reason'))) {
+            return $this->refuse('دوره و دلیل را انتخاب کنید');
+        }
+        if ($this->myReferral($id) === null) {
+            return $this->refuse('این ارجاع به شما اختصاص داده نشده است');
+        }
+        // Re-checked at submit: the invoice may have been paid while the dialog was open.
+        if (app(AgentBoardService::class)->isBought(auth()->user(), $id)) {
+            return $this->refuse(AgentBoardService::WHY_BOUGHT);
         }
 
         try {
-            app(ReferralService::class)->reject(
-                $this->reject_id,
-                $this->reject_course,
-                $this->reject_reason,
-                auth()->user(),
-            );
+            app(ReferralService::class)->reject($id, $course, $reason, auth()->user());
         } catch (\RuntimeException $e) {
-            $this->dispatch('toast', message: $e->getMessage());
+            return $this->refuse($e->getMessage());
         }
 
-        $this->reject_id = null;
-        $this->loadRows();
+        return ['ok' => true];
     }
 
-    /** Open the SMS dialog with the template pre-filled (04 §3.5). */
-    public function openSms(int $referralId, int $template = 1, string $code = '', string $link = ''): void
-    {
-        $referral = CrmReferral::query()->find($referralId);
-        if ($referral === null) {
-            return;
-        }
-
-        $templates = WorkspaceService::smsTemplates(auth()->user()->name);
-        $this->sms_text = str_replace(
-            ['{code}', '{link}'],
-            [$code, $link],
-            $templates[$template]['body'] ?? '',
-        );
-        $this->sms_id = $referralId;
-        $this->sms_parts = CrmSmsMessage::partsFor($this->sms_text);
-    }
-
-    public function updatedSmsText(): void
-    {
-        $this->sms_parts = CrmSmsMessage::partsFor($this->sms_text);
-    }
-
-    /** «ارسال پیام»: the server handler the legacy UI never had (11 #11). */
-    public function sendSms(): void
-    {
-        if ($this->sms_id === null || trim($this->sms_text) === '') {
-            return;
-        }
-
-        app(WorkspaceService::class)->sendSms(
-            (string) (CrmReferral::query()->whereKey($this->sms_id)->value('phone') ?? ''),
-            $this->sms_text,
-            auth()->user(),
-            $this->sms_id,
-        );
-
-        $this->sms_id = null;
-        $this->sms_text = '';
-        $this->loadRows();
-    }
-
-    /** Click-to-call through the PBX bridge (04 §5.2). */
+    /** Click-to-call through the call app (CRM → app API; the app reports the finished call back). */
+    #[Renderless]
     public function dial(string $phone): void
     {
         $result = app(PbxService::class)->callFromCrm(
@@ -235,7 +315,7 @@ class MyReferrals extends Page
         );
 
         if (! ($result['ok'] ?? false)) {
-            $this->dispatch('toast', message: 'تماس برقرار نشد: '.($result['error'] ?? 'خطای پل تلفن'));
+            Notification::make()->title('تماس برقرار نشد: '.($result['error'] ?? 'خطای سرویس تماس'))->danger()->send();
         }
     }
 }

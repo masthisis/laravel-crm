@@ -12,6 +12,6 @@ class DuplicateFileException extends RuntimeException
 {
     public function __construct(public readonly string $hash)
     {
-        parent::__construct('This file was already imported into the source (SHA-1 '.$hash.')');
+        parent::__construct('این فایل پیش‌تر در این منبع درون‌ریزی شده است (SHA-1 '.$hash.')');
     }
 }

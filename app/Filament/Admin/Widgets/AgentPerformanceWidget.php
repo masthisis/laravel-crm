@@ -2,11 +2,18 @@
 
 namespace App\Filament\Admin\Widgets;
 
-use App\Enums\LeadStatus;
+use App\Models\CrmCallLog;
 use App\Models\User;
-use App\Support\Roles;
+use App\Services\Commission\AgentSalesReport;
+use App\Services\Leads\ConversionReportService;
+use App\Support\Jalali;
 use Filament\Widgets\Widget;
 
+/**
+ * This Jalali month per agent: referred leads, buyers, conversion and
+ * calls for both managers; sales amount and commission (with «جمع کل»)
+ * only for the sales manager.
+ */
 class AgentPerformanceWidget extends Widget
 {
     protected static string $view = 'filament.admin.widgets.agent-performance';
@@ -15,28 +22,31 @@ class AgentPerformanceWidget extends Widget
 
     public function getViewData(): array
     {
-        $agents = User::query()
-            ->role([Roles::SALES_STAFF, Roles::ADMIN, Roles::SUPER_ADMIN])
-            ->withCount([
-                'agentLeads',
-                'agentLeads as won_leads_count' => fn ($query) => $query->where('status', LeadStatus::Won),
-            ])
-            ->withSum('commissions as commissions_earned', 'amount')
-            ->orderByDesc('agent_leads_count')
-            ->get()
-            ->map(function (User $agent) {
-                $total = (int) $agent->agent_leads_count;
-                $won = (int) $agent->won_leads_count;
+        $month = Jalali::monthKey(now());
+        [$from, $to] = Jalali::monthRange($month);
+        $withMoney = (bool) auth()->user()?->can('analytics.sales_all');
 
-                return [
-                    'name' => $agent->name,
-                    'assigned' => $total,
-                    'won' => $won,
-                    'conversion' => $total > 0 ? round($won / $total * 100, 1) : null,
-                    'commissions' => number_format((float) $agent->commissions_earned, 2),
-                ];
-            });
+        $conversion = collect(app(ConversionReportService::class)->report(['from' => $from, 'to' => $to], ['from' => $from, 'to' => now()], ['kind' => 'order'], 'owner', 'agent'))
+            ->keyBy('operator_id');
+        $sales = $withMoney ? collect(app(AgentSalesReport::class)->byAgent($month))->keyBy('agent_id') : collect();
 
-        return ['agents' => $agents];
+        $agents = User::query()->eligibleOperators()->get()->map(function (User $agent) use ($conversion, $sales, $from) {
+            $c = $conversion[$agent->id] ?? ['referred' => 0, 'converted' => 0, 'rate' => 0];
+            $s = $sales[$agent->id] ?? ['sales' => 0, 'sales_amount' => 0, 'commission' => 0];
+
+            return [
+                'name' => $agent->name,
+                'referred' => $c['referred'],
+                'converted' => $c['converted'],
+                'rate' => $c['rate'],
+                'calls' => CrmCallLog::query()->where('exten', $agent->operatorCode())->where('called_at', '>=', $from)->count(),
+            ] + $s;
+        })->sortByDesc('referred')->values()->all();
+
+        return [
+            'agents' => $agents,
+            'withMoney' => $withMoney,
+            'total' => AgentSalesReport::total($agents),
+        ];
     }
 }

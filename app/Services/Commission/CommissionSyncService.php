@@ -5,6 +5,7 @@ namespace App\Services\Commission;
 use App\Models\CommissionEarning;
 use App\Models\CrmDiscount;
 use App\Models\CrmInvoice;
+use App\Models\CrmLeadType;
 use App\Models\LeadAssignment;
 use App\Models\LeadContact;
 use App\Models\LeadSource;
@@ -17,27 +18,13 @@ use Illuminate\Support\Facades\Cache;
  * invoices, insert-only, idempotent by invoice_id. Recipient = the owner
  * of the used agent discount code (assignment alone earns nothing);
  * ambiguous codes (several owners) get agent NULL + status review.
- * Rate = the buyer's latest assignment's source before payment, else the
+ * Rate = the matching commission rule (original/reengaged/sold sources),
+ * else the buyer's latest assignment's source before payment, else the
  * lead-type rates from the PRD, else the default.
  */
 class CommissionSyncService
 {
     public const LOCK = 'crm_commission_sync';
-
-    /** PRD rates by lead type (09 §1). */
-    public const LEAD_TYPE_RATES = [
-        'trial_only' => 6.0,
-        'trial_previous' => 4.0,
-        'consult' => 2.0,        // app_moshavare
-        'churned_20d' => 4.0,
-        'renewal' => 3.0,        // app_users_lead
-        'unregistered' => 2.0,
-        'app_moshavare' => 2.0,
-        'app_users_lead' => 3.0,
-        'cryptopumpt_link' => 2.0,
-        'lead_webinar' => 2.0,
-        'unpaid_invoice' => 2.0,
-    ];
 
     public function __construct(
         private readonly int $batch = 500,
@@ -70,13 +57,18 @@ class CommissionSyncService
                 ->where('discount', '!=', '')
                 ->where('discount', '!=', '0')
                 ->whereNotIn('id', CommissionEarning::query()->select('invoice_id'))
+                // Only codes an agent owns: an unowned invoice earns nothing and must not be picked
+                // again every pass (it used to fill the batch and stall the sync). It is picked up
+                // once its code gets an owner.
+                ->whereRaw('LOWER(discount) IN (SELECT LOWER(code) FROM crm_discounts WHERE operatorid > 0)')
                 ->orderBy('id')
                 ->limit($this->batch)
                 ->get();
 
             $processed = 0;
+            $resolver = new CommissionRuleResolver;
             foreach ($invoices as $invoice) {
-                if ($this->recordEarning($invoice, $startAt)) {
+                if ($this->recordEarning($invoice, $startAt, $resolver)) {
                     $processed++;
                 }
             }
@@ -85,9 +77,26 @@ class CommissionSyncService
         });
     }
 
-    /** Record one earning. Returns false when no agent code owns it. */
-    public function recordEarning(CrmInvoice $invoice, Carbon $startAt): bool
+    /**
+     * Recompute every earning not yet covered by a recorded payout (agent +
+     * month), e.g. after the one-time imports corrected invoices, payment
+     * times and assignments. Earnings inside a payout are never touched.
+     *
+     * @return int earnings removed for recomputation
+     */
+    public function resetUnpaid(): int
     {
+        return CommissionEarning::query()
+            ->where(fn ($q) => $q->whereNull('agent_id')->orWhereNotExists(fn ($p) => $p->selectRaw('1')->from('commission_payouts')
+                ->whereColumn('commission_payouts.agent_id', 'commission_earnings.agent_id')
+                ->whereColumn('commission_payouts.month', 'commission_earnings.month')))
+            ->delete();
+    }
+
+    /** Record one earning. Returns false when no agent code owns it. */
+    public function recordEarning(CrmInvoice $invoice, Carbon $startAt, ?CommissionRuleResolver $resolver = null): bool
+    {
+        $resolver ??= new CommissionRuleResolver;
         $code = trim((string) $invoice->discount);
 
         // Owners = the distinct operators owning rows with this code (case-insensitive).
@@ -107,6 +116,7 @@ class CommissionSyncService
 
         // Rate: the buyer's latest assignment before payment, whoever held it.
         $assignment = null;
+        $contactId = null;
         if ($buyerId !== null || $buyerPhone !== null) {
             $contactQuery = LeadContact::query();
             if ($buyerPhone !== null) {
@@ -126,9 +136,14 @@ class CommissionSyncService
             }
         }
 
-        [$rate, $sourceId, $sourceName] = $assignment !== null && $assignment->source_id !== null
-            ? $this->rateFromSource($assignment->source_id)
-            : $this->rateForLeadType($assignment?->crm_lead_type);
+        [$original, $reengaged] = $contactId !== null ? $resolver->entrySources($contactId, $paidAt) : [null, null];
+        $sold = $assignment?->source_id;
+        $rule = $resolver->resolve($original, $reengaged, $sold);
+
+        $source = $sold !== null ? LeadSource::query()->find($sold) : null;
+        $rate = $this->estimateRate($original, $reengaged, $sold, $source?->commission_percent, $assignment?->crm_lead_type, $resolver);
+        $sourceId = $sold;
+        $sourceName = $source?->name;
 
         $paidAmount = (int) $invoice->total;
         $amount = (int) round($paidAmount * $rate / 100);
@@ -143,6 +158,10 @@ class CommissionSyncService
             'source_id' => $sourceId,
             'source_name' => $sourceName,
             'rate' => $rate,
+            'commission_rule_id' => $rule?->id,
+            'original_source_id' => $original,
+            'reengaged_source_id' => $reengaged,
+            'sold_source_id' => $sold,
             'paid_amount' => $paidAmount,
             'amount' => $amount,
             'paid_at' => $paidAt,
@@ -153,24 +172,17 @@ class CommissionSyncService
         return true;
     }
 
-    /** @return array{0: float, 1: int|null, 2: string|null} */
-    private function rateFromSource(int $sourceId): array
+    /**
+     * The rate a lead earns: matching rule > its source's percent > PRD lead-type rate > default (09 §1).
+     * Shared with the agent board so the percent on a card cannot drift from the real earning.
+     */
+    public function estimateRate(?int $original, ?int $reengaged, ?int $sold, ?float $sourcePercent, ?string $leadType, ?CommissionRuleResolver $resolver = null): float
     {
-        $source = LeadSource::query()->find($sourceId);
+        $default = (float) config('crm.commission.default_percent', 2);
+        $rule = ($resolver ?? new CommissionRuleResolver)->resolve($original, $reengaged, $sold);
 
-        return [
-            (float) ($source->commission_percent ?? config('crm.commission.default_percent', 2)),
-            $sourceId,
-            $source?->name,
-        ];
-    }
-
-    /** PRD rate by lead type, else the default (09 §1). */
-    /** @return array{0: float, 1: int|null, 2: string|null} */
-    private function rateForLeadType(?string $leadType): array
-    {
-        $rate = self::LEAD_TYPE_RATES[$leadType] ?? (float) config('crm.commission.default_percent', 2);
-
-        return [$rate, null, null];
+        return $rule !== null
+            ? (float) $rule->rate
+            : ($sold !== null ? (float) ($sourcePercent ?? $default) : (CrmLeadType::percentOf($leadType) ?? $default));
     }
 }

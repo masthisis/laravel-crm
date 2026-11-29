@@ -1,4 +1,4 @@
-FROM dunglas/frankenphp:1-php8.3-alpine AS paas
+FROM dunglas/frankenphp:1-php8.3-alpine AS vendor
 
 WORKDIR /app
 
@@ -9,7 +9,23 @@ COPY composer.json composer.lock* ./
 RUN composer install --no-dev --no-scripts --no-autoloader --prefer-dist --no-interaction --no-progress \
     || composer update --no-dev --no-scripts --no-autoloader --prefer-dist --no-interaction --no-progress
 
+# The Filament panel theme (Vite + Tailwind 3) → public/build; it reads vendor/filament.
+FROM node:22-alpine AS assets
+
+WORKDIR /app
+
+COPY package.json package-lock.json vite.config.js postcss.config.js ./
+RUN npm ci --no-audit --no-fund
+
+COPY resources resources
+COPY app app
+COPY --from=vendor /app/vendor/filament vendor/filament
+RUN npm run build
+
+FROM vendor AS paas
+
 COPY . .
+COPY --from=assets /app/public/build public/build
 
 RUN composer dump-autoload --optimize --no-dev --classmap-authoritative \
     && chown -R www-data:www-data storage bootstrap/cache \

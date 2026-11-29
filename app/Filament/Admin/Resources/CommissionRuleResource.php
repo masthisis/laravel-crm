@@ -4,75 +4,76 @@ namespace App\Filament\Admin\Resources;
 
 use App\Filament\Admin\Resources\CommissionRuleResource\Pages;
 use App\Models\CommissionRule;
+use App\Models\LeadSource;
 use Filament\Forms;
 use Filament\Forms\Form;
 use Filament\Resources\Resource;
 use Filament\Tables;
 use Filament\Tables\Table;
 
+/** Commission rate by (original, reengaged, sold) source combination; empty source = «هر منبع». */
 class CommissionRuleResource extends Resource
 {
     protected static ?string $model = CommissionRule::class;
 
+    protected static ?string $modelLabel = 'قانون پورسانت';
+
+    protected static ?string $pluralModelLabel = 'قوانین پورسانت';
+
     protected static ?string $navigationIcon = 'heroicon-o-calculator';
 
-    protected static ?string $navigationGroup = 'Commissions';
+    protected static ?int $navigationSort = 11;
 
-    protected static ?int $navigationSort = 1;
+    public static function canViewAny(): bool
+    {
+        return (bool) auth()->user()?->can('commission.manage');
+    }
+
+    /** @return array<int, Forms\Components\Select> */
+    public static function sourceSelects(): array
+    {
+        $select = fn (string $name, string $label) => Forms\Components\Select::make($name)
+            ->label($label)->placeholder('هر منبع')
+            ->options(fn () => LeadSource::query()->orderBy('name')->pluck('name', 'id'))
+            ->searchable();
+
+        return [
+            $select('original_source_id', 'منبع اصلی'),
+            $select('reengaged_source_id', 'منبع تعامل مجدد'),
+            $select('sold_source_id', 'منبع فروش'),
+        ];
+    }
 
     public static function form(Form $form): Form
     {
-        return $form
-            ->schema([
-                Forms\Components\TextInput::make('name')->required()->maxLength(255),
-                Forms\Components\TextInput::make('rate')
-                    ->numeric()->required()->minValue(0)->maxValue(100)
-                    ->suffix('%')
-                    ->helperText('Percentage of the deal amount paid to the agent.'),
-                Forms\Components\TextInput::make('priority')->numeric()->default(0)
-                    ->helperText('Higher priority wins ties between equally specific rules.'),
-                Forms\Components\Toggle::make('is_active')->default(true)->inline(),
-                Forms\Components\Textarea::make('description')->columnSpanFull(),
-
-                Forms\Components\Section::make('Source combination')
-                    ->description('Leave a field empty to match ANY source. The most specific matching rule wins.')
-                    ->schema([
-                        Forms\Components\Select::make('original_source_id')
-                            ->relationship('originalSource', 'name')->searchable()->preload()
-                            ->label('Original source (any if empty)'),
-                        Forms\Components\Select::make('re_engaged_source_id')
-                            ->relationship('reEngagedSource', 'name')->searchable()->preload()
-                            ->label('Re-engagement source (any if empty)'),
-                        Forms\Components\Select::make('sold_source_id')
-                            ->relationship('soldSource', 'name')->searchable()->preload()
-                            ->label('Closing source (any if empty)'),
-                    ])
-                    ->columns(3),
-            ]);
+        return $form->schema([
+            Forms\Components\TextInput::make('name')->label('نام')->required()->maxLength(255),
+            Forms\Components\TextInput::make('rate')->label('درصد پورسانت')->required()->numeric()->minValue(0)->maxValue(100)->suffix('٪'),
+            ...static::sourceSelects(),
+            Forms\Components\TextInput::make('priority')->label('اولویت')->numeric()->default(0)->required()
+                ->helperText('در برابری دقت، اولویت بالاتر برنده است.'),
+            Forms\Components\Toggle::make('is_active')->label('فعال')->default(true)->inline(),
+        ])->columns(2);
     }
 
     public static function table(Table $table): Table
     {
         return $table
             ->columns([
-                Tables\Columns\TextColumn::make('name')->searchable(),
-                Tables\Columns\TextColumn::make('originalSource.name')->label('Original')->badge()->placeholder('*'),
-                Tables\Columns\TextColumn::make('reEngagedSource.name')->label('Re-engaged')->badge()->color('purple')->placeholder('*'),
-                Tables\Columns\TextColumn::make('soldSource.name')->label('Closed via')->badge()->color('success')->placeholder('*'),
-                Tables\Columns\TextColumn::make('rate')->suffix('%'),
-                Tables\Columns\TextColumn::make('priority')->sortable(),
-                Tables\Columns\IconColumn::make('is_active')->boolean(),
+                Tables\Columns\TextColumn::make('name')->label('نام')->searchable(),
+                Tables\Columns\TextColumn::make('originalSource.name')->label('منبع اصلی')->placeholder('هر منبع'),
+                Tables\Columns\TextColumn::make('reengagedSource.name')->label('منبع تعامل مجدد')->placeholder('هر منبع'),
+                Tables\Columns\TextColumn::make('soldSource.name')->label('منبع فروش')->placeholder('هر منبع'),
+                Tables\Columns\TextColumn::make('rate')->label('درصد پورسانت')->suffix('٪'),
+                Tables\Columns\TextColumn::make('priority')->label('اولویت')->sortable(),
+                Tables\Columns\ToggleColumn::make('is_active')->label('فعال'),
             ])
             ->actions([
                 Tables\Actions\EditAction::make(),
                 Tables\Actions\DeleteAction::make(),
             ])
-            ->bulkActions([
-                Tables\Actions\BulkActionGroup::make([
-                    Tables\Actions\DeleteBulkAction::make(),
-                ]),
-            ])
-            ->defaultSort('priority', 'desc');
+            ->defaultSort('priority', 'desc')
+            ->emptyStateHeading('داده‌ای یافت نشد.');
     }
 
     public static function getPages(): array

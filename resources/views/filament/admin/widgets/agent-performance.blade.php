@@ -1,35 +1,50 @@
-<div {{ $attributes }} class="fi-widget overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-gray-950/5 dark:bg-gray-900">
-    <div class="px-4 py-3 text-sm font-semibold text-gray-950 dark:text-white">
-        Agent performance — assigned leads, won deals, conversion rate &amp; earned commissions
-    </div>
-    <table style="width:100%; border-collapse:collapse;">
-        <thead>
-            <tr style="background:#f9fafb; text-align:left;">
-                <th style="padding:8px 16px; font-size:12px; color:#6b7280;">Agent</th>
-                <th style="padding:8px 16px; font-size:12px; color:#6b7280;">Assigned</th>
-                <th style="padding:8px 16px; font-size:12px; color:#6b7280;">Won</th>
-                <th style="padding:8px 16px; font-size:12px; color:#6b7280;">Conversion</th>
-                <th style="padding:8px 16px; font-size:12px; color:#6b7280;">Commissions earned</th>
-            </tr>
-        </thead>
-        <tbody>
-            @forelse($agents as $agent)
-                <tr style="border-top:1px solid #f3f4f6;">
-                    <td style="padding:8px 16px;">{{ $agent['name'] }}</td>
-                    <td style="padding:8px 16px;">{{ $agent['assigned'] }}</td>
-                    <td style="padding:8px 16px;">{{ $agent['won'] }}</td>
-                    <td style="padding:8px 16px;">
-                        {{ $agent['conversion'] === null ? '—' : $agent['conversion'].'%' }}
-                    </td>
-                    <td style="padding:8px 16px;">{{ config('crm.currency', 'USD') }} {{ $agent['commissions'] }}</td>
-                </tr>
-            @empty
-                <tr style="border-top:1px solid #f3f4f6;">
-                    <td colspan="5" style="padding:16px; color:#6b7280;">
-                        No agents yet — create sales_staff users under Administration → Users.
-                    </td>
-                </tr>
-            @endforelse
-        </tbody>
-    </table>
-</div>
+@php $n = fn ($v) => \App\Support\Persian::toPersian((string) $v); $t = fn ($v) => \App\Support\Persian::toman($v); @endphp
+<x-filament-widgets::widget>
+    <x-filament::section>
+        <x-slot:heading>به تفکیک کارشناس — این ماه</x-slot:heading>
+        <div class="overflow-x-auto">
+            <table class="w-full text-sm">
+                <thead>
+                    <tr class="border-b text-right dark:border-gray-700">
+                        <th class="px-3 py-2">کارشناس</th>
+                        <th class="px-3 py-2">لیدهای ارجاع‌شده</th>
+                        <th class="px-3 py-2">خریداران</th>
+                        <th class="px-3 py-2">نرخ تبدیل</th>
+                        <th class="px-3 py-2">کل تماس‌ها</th>
+                        @if ($withMoney)
+                            <th class="px-3 py-2">تعداد فروش</th>
+                            <th class="px-3 py-2">مبلغ</th>
+                            <th class="px-3 py-2">پورسانت</th>
+                        @endif
+                    </tr>
+                </thead>
+                <tbody>
+                    @forelse ($agents as $a)
+                        <tr class="border-b border-gray-100 dark:border-gray-800">
+                            <td class="px-3 py-2">{{ $a['name'] }}</td>
+                            <td class="px-3 py-2">{{ $n($a['referred']) }}</td>
+                            <td class="px-3 py-2">{{ $n($a['converted']) }}</td>
+                            <td class="px-3 py-2">{{ $n($a['rate']) }}٪</td>
+                            <td class="px-3 py-2">{{ $n($a['calls']) }}</td>
+                            @if ($withMoney)
+                                <td class="px-3 py-2">{{ $n($a['sales']) }}</td>
+                                <td class="px-3 py-2">{{ $t($a['sales_amount']) }}</td>
+                                <td class="px-3 py-2">{{ $t($a['commission']) }}</td>
+                            @endif
+                        </tr>
+                    @empty
+                        <tr><td colspan="8" class="px-3 py-4 text-gray-500">داده‌ای نیست</td></tr>
+                    @endforelse
+                    @if ($withMoney && $agents !== [])
+                        <tr class="font-bold">
+                            <td class="px-3 py-2" colspan="5">جمع کل</td>
+                            <td class="px-3 py-2">{{ $n($total['sales']) }}</td>
+                            <td class="px-3 py-2">{{ $t($total['sales_amount']) }}</td>
+                            <td class="px-3 py-2">{{ $t($total['commission']) }}</td>
+                        </tr>
+                    @endif
+                </tbody>
+            </table>
+        </div>
+    </x-filament::section>
+</x-filament-widgets::widget>

@@ -9,6 +9,7 @@ use App\Services\Capture\CaptureService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 
 class LeadCaptureController extends Controller
 {
@@ -24,11 +25,14 @@ class LeadCaptureController extends Controller
     public function show(LeadIntegration $integration)
     {
         abort_unless($integration->is_active, 404);
-        abort_unless(in_array($integration->driver, [IntegrationDriver::FormEmbed, IntegrationDriver::Webhook], true), 404);
+        // Only form_embed integrations accept a token-less (id-only) post; a webhook form could never be submitted.
+        abort_unless($integration->driver === IntegrationDriver::FormEmbed, 404);
 
+        // The form posts to /api/leads, which has no session: the outcome comes back in the redirect URL.
         return view('embed.lead-form', [
             'integration' => $integration,
             'submitted' => request()->boolean('submitted'),
+            'failed' => request()->boolean('error'),
         ]);
     }
 
@@ -37,12 +41,20 @@ class LeadCaptureController extends Controller
         $integration = $this->resolveIntegration($request);
 
         if ($integration === null || ! $integration->is_active) {
-            return $this->respond($request, 404, ['message' => 'Invalid or inactive integration token.']);
+            return $this->respond($request, 404, ['message' => 'توکن یکپارچه‌سازی نامعتبر یا غیرفعال است.']);
         }
 
         $channel = $this->registry->for($integration->driver);
 
-        $validated = $request->validate($channel->rules());
+        try {
+            $validated = $request->validate($channel->rules());
+        } catch (ValidationException $e) {
+            if ($request->expectsJson()) {
+                throw $e;
+            }
+
+            return $this->respond($request, 422, []); // the browser form shows a generic error (no session for the field errors)
+        }
 
         $outcome = $this->capture->capture($integration, $channel->mapPayload($validated, $integration));
 
@@ -93,8 +105,9 @@ class LeadCaptureController extends Controller
 
         $integration = $this->resolveIntegration($request);
 
-        return redirect()
-            ->route('leads.embed-form', ['integration' => $integration->id ?? 0])
-            ->with('submitted', $status < 300);
+        return redirect()->route('leads.embed-form', [
+            'integration' => $integration->id ?? (int) $request->input('integration_id'),
+            ...($status < 300 ? ['submitted' => 1] : ['error' => 1]),
+        ]);
     }
 }

@@ -11,6 +11,11 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  */
 class LeadReferralContext extends Model
 {
+    /** One context per referral: the referral id is the key (the table has no id column). */
+    protected $primaryKey = 'crm_referral_id';
+
+    public $incrementing = false;
+
     public const STATUS_COMPLETE = 'complete';
 
     public const STATUS_INFERRED = 'inferred';

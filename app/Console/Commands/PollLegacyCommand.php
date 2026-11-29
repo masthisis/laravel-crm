@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Services\Intake\PollLegacyService;
+use App\Services\Legacy\LegacyGateway;
 use Illuminate\Console\Command;
 
 class PollLegacyCommand extends Command
@@ -11,12 +12,12 @@ class PollLegacyCommand extends Command
         {--daemon : Keep polling every CRM_POLL_INTERVAL seconds}
         {--once : One pass (default)}';
 
-    protected $description = 'Poll the legacy tables by id cursor / status window and feed the intake (spec 03 §4)';
+    protected $description = 'بررسی دوره‌ای جدول‌های قدیمی بر اساس نشانگر شناسه یا بازه وضعیت و ارسال به ورودی';
 
-    public function handle(PollLegacyService $service): int
+    public function handle(PollLegacyService $service, LegacyGateway $legacy): int
     {
-        if (! $service->legacyEnabled()) {
-            $this->error('Legacy connection disabled. Set LEGACY_DB_ENABLED=true plus LEGACY_DB_HOST/DATABASE/USERNAME/PASSWORD.');
+        if (! $legacy->enabled()) {
+            $this->error('اتصال سامانه قدیمی غیرفعال است. مقدار LEGACY_DB_ENABLED=true را همراه با LEGACY_DB_HOST/DATABASE/USERNAME/PASSWORD تنظیم کنید.');
 
             return self::FAILURE;
         }
@@ -33,7 +34,7 @@ class PollLegacyCommand extends Command
                         $this->line("  {$cursor}: {$count}");
                     }
                 }
-                $this->info("pass complete: {$total} rows fed to the intake");
+                $this->info("بررسی کامل شد: {$total} ردیف به ورودی ارسال شد");
             }
 
             if (! $this->option('daemon')) {

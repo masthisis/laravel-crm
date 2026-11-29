@@ -152,3 +152,139 @@ dependabot.yml               (weekly composer/actions/docker updates)
 Required secrets/variables are listed in §2.2 and §3. Without SSH secrets the
 deploy steps are skipped (`continue-on-error`) — images are still published, so
 any server can pull manually.
+
+---
+
+## 6. Go-live against `alireza3_new`
+
+The CRM reads the legacy platform database (`alireza3_new`) and writes to it in
+one place only: the ticket reply on پرونده مشتری. Everything else (leads,
+accounts, invoices, assignment history, UTM links) is read.
+
+### 6.1 Database users on the legacy MariaDB
+
+Create both users on the MariaDB server and allow the CRM host to reach port 3306,
+through the firewall or a VPN/SSH tunnel.
+
+```sql
+-- read-only user (spec 03 §7)
+CREATE USER 'crm_readonly'@'<crm-host>' IDENTIFIED BY '<strong password>';
+GRANT SELECT ON alireza3_new.* TO 'crm_readonly'@'<crm-host>';
+
+-- ticket replies only (optional: without it the reply button is hidden)
+CREATE USER 'crm_writer'@'<crm-host>' IDENTIFIED BY '<strong password>';
+GRANT SELECT, INSERT ON alireza3_new.rayan_ticket_sub   TO 'crm_writer'@'<crm-host>';
+GRANT SELECT, UPDATE ON alireza3_new.rayan_ticket_group TO 'crm_writer'@'<crm-host>';
+```
+
+Granting SELECT on the whole database is the simple choice. To restrict it, grant
+per table: the tables in spec 03 §7, plus `utm_link`, `utm_record` and
+`source_attribution`.
+
+### 6.2 First deploy
+
+```bash
+cp .env.production.example .env.production   # fill every empty value
+docker compose -f docker-compose.production.yml --env-file .env.production run --rm app php artisan key:generate --show   # paste into APP_KEY
+APP_IMAGE=ghcr.io/masthisis/laravel-crm:<tag> make prod-up
+make prod-migrate
+docker compose -f docker-compose.production.yml --env-file .env.production exec app php artisan db:seed --force
+```
+
+`db:seed` creates the roles, the lead sources, the lookup lists, the sales manager
+(`CRM_ADMIN_*`) and the developer (`CRM_DEVELOPER_*`). It refuses to run without the
+two passwords. It is safe to run again: rows that already exist and rows admins
+added are kept.
+
+**Set and test the connection in the panel (developer).** Log in as the developer and
+open the user menu → **تنظیمات پنل → تنظیمات توسعه‌دهنده**. Fill in the read-only user
+(host, port, database, user, password) and, optionally, the ticket-reply user. Press
+**آزمایش اتصال**: it connects without saving and checks every table the CRM needs.
+Then turn on «اتصال فعال باشد» and save.
+
+- **Precedence:** values saved there override `.env`, and an empty field falls back to `.env`.
+- **Secrets:** passwords and keys are stored encrypted with `APP_KEY` and are never shown again.
+- **Workers:** the queue worker restarts by itself after a save.
+- **Same page:** it also holds the PWA, SMS and polling settings. **آزمایش پیامک**
+  checks the sms.ir key by reading the account credit, without sending anything. The
+  developer also manages **الگوهای پیامکی**, the sms.ir templates, each with a test send.
+- **Developer only:** integrations and sync runs live under the same menu, and only the developer sees them.
+
+### 6.3 One-time imports (developer)
+
+Log in as the developer and open **مدیریت → ورود اولیه داده‌ها**. Press **اجرای همه**,
+or run the steps one at a time in this order: کاربران CRM قدیمی, the lead tables,
+حساب‌های کاربری, فاکتورها, سوابق ارجاع, لینک‌های UTM, لیدهای لینک UTM.
+
+**کاربران CRM قدیمی.** Every user of the old operator CRM (`rayan_crmoperator`) becomes
+a کارشناس فروش, with the same extension.
+
+- **Login:** they sign in with their old username and password. The old CRM stored the
+  password in plain text; the CRM stores it hashed.
+- **Existing agents:** an agent already created with the same extension is linked,
+  not duplicated, and keeps their own password.
+- **Inactive users:** users inactive in the old CRM are imported as inactive.
+- **Re-runs:** a re-run only adds new users and never resets a password.
+- **Not imported:** users that could not be imported are listed on the page with the reason.
+
+- **How a step runs.** Each step is a queued job, so the `worker` service must be up.
+  A job works for about 40 seconds, then queues itself again until the step is done.
+  The page shows how far each step has read (last legacy id / highest id) and any error.
+  After an error, press **اجرای دوباره**: the step continues from where it stopped.
+- **Polling waits for the imports.** The minute poll (`crm:poll-legacy`, run by the
+  `scheduler` service) skips leads, accounts, invoices and UTM until their import has
+  finished, then continues from that point. It never walks the whole history.
+- **The assignment history is a one-time import.** It is not polled: once it has run,
+  the CRM is the only place leads are referred. Run it again after adding agents
+  (below), so their old referrals are linked to them.
+- **Shell equivalents:** `php artisan crm:copy-legacy-leads --all` and
+  `php artisan crm:import-legacy-referrals`.
+
+### 6.4 Hand-over to the sales team
+
+The sales manager logs in and fills in the operating data:
+
+1. **کاربران.** The old CRM's agents are already there (see 6.3). Add new agents with
+   role کارشناس فروش or کارشناس پشتیبانی and **داخلی** (the agent's extension). The extension links old referrals, calls and
+   discount codes to the agent. The «داخلی‌های بدون کاربر» table on the imports page
+   lists the extensions still missing a user.
+2. **کدهای تخفیف.** Each code is listed with its agent. Codes without an agent earn
+   nothing; set one with «تعیین کارشناس». An agent set here is never overwritten by the
+   legacy data.
+3. **منابع لید** and **انواع لید.** Set the commission percentage per source (including
+   «لینک UTM») and per lead type. The lead-type rate applies when the sale's source has none.
+4. **قوانین پورسانت.** Add rules for specific source combinations, if needed.
+5. **تنظیمات فروش.** Set «شروع محاسبه پورسانت» (the first invoice date that earns),
+   the default percent, and the «در انتظار پرداخت» days. Then the developer runs
+   «محاسبه پورسانت» on the imports page once.
+
+Reference data is seeded, never hard-coded:
+- `db:seed` fills lead types and the code lists (names of legacy order, ticket and plan
+  codes; statuses that count as a purchase; product groups).
+- The sales manager edits lead types; the developer edits the code lists under
+  **تنظیمات پنل → فهرست‌های مرجع**.
+- Area codes for phone numbers are read from `rayan_codeintercity` in the legacy DB.
+
+### 6.5 Live notifications (WebSockets)
+
+The panels receive notifications live through **Laravel Reverb** (the `reverb` service,
+`CONTAINER_ROLE=reverb`). The browser connects to the site itself, and nginx forwards
+`/app/` to the reverb container.
+
+- **Keys:** set `REVERB_APP_ID`, `REVERB_APP_KEY` and `REVERB_APP_SECRET` to random strings.
+- **Public address:** `REVERB_CLIENT_HOST` / `PORT` / `SCHEME` are the public address,
+  for example `crm.example.com` / `443` / `https`. Behind a TLS proxy, also forward
+  WebSocket upgrades for `/app/`.
+- **Worker required:** the `worker` service must run, because broadcasts go through the queue.
+- **Without keys:** if the keys are empty, the panels fall back to checking every 30 seconds.
+
+Notifications sent:
+
+| When | To | Sent by |
+| --- | --- | --- |
+| A lead is referred | the agent | at referral time |
+| A reminder or «پیگیری مجدد» follow-up is due | the agent | `crm:notify-due-reminders`, every minute |
+| Morning summary of due reminders | each agent | `crm:send-followup-digest`, 08:00 |
+| «در انتظار پرداخت» leads returned | the agent | `crm:expire-waiting`, daily |
+| An import step finished or failed | the developer | the import job |
+| External lead sync problems | the managers | `crm:sync-external-leads` |

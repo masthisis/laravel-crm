@@ -4,8 +4,10 @@ namespace App\Services\Phone;
 
 use App\Models\CrmCallLog;
 use App\Models\User;
+use App\Services\Legacy\LegacyGateway;
 use App\Support\Persian;
 use App\Support\PhoneNormalizer;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
@@ -18,7 +20,13 @@ class PbxService
 {
     public function bridgeEnabled(): bool
     {
-        return config('crm.pbx.bridge') !== null && config('crm.pbx.bridge') !== '';
+        return self::enabled();
+    }
+
+    /** Click-to-call needs CRM_PBX_BRIDGE; views hide the dial button without it. */
+    public static function enabled(): bool
+    {
+        return filled(config('crm.pbx.bridge'));
     }
 
     /**
@@ -55,15 +63,21 @@ class PbxService
         return $digits !== '' ? $digits : null;
     }
 
-    /** @return list<string> Iranian area codes without the leading 0 (rayan_codeintercity). */
+    /**
+     * Iranian area codes without the leading 0, from the legacy table
+     * rayan_codeintercity (read once a day). Empty while legacy is off.
+     *
+     * @return list<string>
+     */
     public static function areaCodes(): array
     {
-        return [
-            '21', '26', '31', '41', '44', '51', '54', '56', '58', '61',
-            '66', '71', '76', '77', '83', '84', '86', '87', '11', '13',
-            '14', '15', '16', '17', '18', '19', '20', '23', '25', '28',
-            '29', '32', '33', '34', '35', '37', '38', '39', '42', '45',
-        ];
+        $legacy = app(LegacyGateway::class);
+        if (! $legacy->enabled()) {
+            return [];
+        }
+
+        return Cache::remember('crm:legacy:area-codes', 86400, fn () => $legacy->get($legacy->table('rayan_codeintercity')->select('numbercode'))
+            ->map(fn (object $r) => ltrim(trim((string) $r->numbercode), '0'))->filter()->unique()->values()->all());
     }
 
     /** Log an incoming/outgoing call (04 §5.1) — deduped per extension. */
@@ -101,7 +115,7 @@ class PbxService
     public function callFromCrm(User $operator, string $number, ?string $name = null): array
     {
         if (! $this->bridgeEnabled()) {
-            return ['ok' => false, 'error' => 'PBX bridge is not configured (CRM_PBX_BRIDGE)'];
+            return ['ok' => false, 'error' => 'پل مرکز تلفن تنظیم نشده است (CRM_PBX_BRIDGE)'];
         }
 
         $payload = [
@@ -116,7 +130,7 @@ class PbxService
 
             return ['ok' => $response->successful(), 'body' => $response->body()];
         } catch (\Throwable $e) {
-            Log::warning('Click-to-call failed', ['error' => $e->getMessage()]);
+            Log::warning('برقراری تماس ناموفق بود', ['error' => $e->getMessage()]);
 
             return ['ok' => false, 'error' => 'bridge_unreachable'];
         }

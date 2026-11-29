@@ -2,45 +2,42 @@
 
 namespace App\Filament\Agent\Widgets;
 
-use App\Enums\LeadStatus;
-use App\Models\Lead;
+use App\Services\Commission\AgentSalesReport;
+use App\Services\Leads\ConversionReportService;
+use App\Support\Jalali;
+use App\Support\Persian;
 use Filament\Widgets\StatsOverviewWidget as BaseWidget;
 use Filament\Widgets\StatsOverviewWidget\Stat;
-use Illuminate\Support\Number;
 
+/**
+ * This Jalali month for me only: leads referred to me, how many bought
+ * (owner at purchase, spec 05 §10), my sales and my commission.
+ */
 class AgentStatsWidget extends BaseWidget
 {
+    protected int|string|array $columnSpan = 'full';
+
     protected function getStats(): array
     {
-        $userId = auth()->id();
+        $month = Jalali::monthKey(now());
+        [$from, $to] = Jalali::monthRange($month);
 
-        $pipeline = Lead::query()
-            ->where('assigned_agent_id', $userId)
-            ->whereIn('status', [LeadStatus::New, LeadStatus::Contacted, LeadStatus::Qualified, LeadStatus::ReEngaged])
-            ->count();
+        $conversion = app(ConversionReportService::class)->report(
+            ['from' => $from, 'to' => $to], ['from' => $from, 'to' => now()], ['kind' => 'order'], 'owner', 'agent', auth()->id(),
+        )[0] ?? ['referred' => 0, 'converted' => 0, 'rate' => 0];
 
-        $pipelineValue = (float) Lead::query()
-            ->where('assigned_agent_id', $userId)
-            ->whereIn('status', [LeadStatus::New, LeadStatus::Contacted, LeadStatus::Qualified, LeadStatus::ReEngaged])
-            ->sum('estimated_value');
-
-        $won = Lead::query()->where('assigned_agent_id', $userId)->where('status', LeadStatus::Won)->count();
-        $pending = (float) auth()->user()->commissions()->where('status', 'pending')->sum('amount');
-
-        $currency = config('crm.currency', 'USD');
+        $sales = AgentSalesReport::total(app(AgentSalesReport::class)->bySource($month, auth()->id()));
 
         return [
-            Stat::make('Open pipeline', $pipeline.' leads')
-                ->description(Number::currency($pipelineValue, $currency).' estimated value')
-                ->color('primary')
-                ->icon('heroicon-o-user-group'),
-            Stat::make('Deals won', $won)
-                ->color('success')
-                ->icon('heroicon-o-trophy'),
-            Stat::make('Pending commissions', Number::currency($pending, $currency))
-                ->description('Awaiting approval / payment')
-                ->color('warning')
-                ->icon('heroicon-o-clock'),
+            Stat::make('لیدهای ارجاع‌شده', Persian::toPersian((string) $conversion['referred']))->description('این ماه')
+                ->icon('heroicon-o-arrow-right-circle')->extraAttributes(['class' => 'an-tone-accent']),
+            Stat::make('خریداران', Persian::toPersian((string) $conversion['converted']))
+                ->description('نرخ تبدیل '.Persian::toPersian((string) $conversion['rate']).'٪')->color('success')
+                ->icon('heroicon-o-check-badge')->extraAttributes(['class' => 'an-tone-success']),
+            Stat::make('تعداد فروش', Persian::toPersian((string) $sales['sales']))->description(Persian::toman($sales['sales_amount']))
+                ->icon('heroicon-o-shopping-cart')->extraAttributes(['class' => 'an-tone-aqua']),
+            Stat::make('پورسانت', Persian::toman($sales['commission']))->description('این ماه')->color('warning')
+                ->icon('heroicon-o-banknotes')->extraAttributes(['class' => 'an-tone-warning']),
         ];
     }
 }

@@ -2,6 +2,7 @@
 
 namespace App\Filament\Agent\Pages;
 
+use App\Models\CrmCodeList;
 use App\Models\CrmInvoice;
 use App\Models\CrmInvoiceLine;
 use App\Models\User;
@@ -18,11 +19,9 @@ class SalesChart extends Page
 {
     protected static ?string $navigationIcon = 'heroicon-o-chart-bar';
 
-    protected static ?string $navigationGroup = 'کارتابل فروش';
-
     protected static ?string $title = 'نمودار فروش';
 
-    protected static ?int $navigationSort = 5;
+    protected static ?int $navigationSort = 7;
 
     protected static string $view = 'filament.agent.pages.sales-chart';
 
@@ -50,16 +49,15 @@ class SalesChart extends Page
             ? (Jalali::parse($this->date_end) ?? Carbon::parse($this->date_end))->endOfDay()
             : now()->endOfDay();
 
-        $operators = User::query()
-            ->where('is_active', true)
-            ->whereNotNull('exten')->where('exten', '!=', '')
-            ->where('id', '!=', 1) // operator id 1 excluded from the chart (04 §3.8)
-            ->get();
+        // Own sales only: an agent never sees another agent's sales (legacy showed every agent's counts).
+        $operators = collect([auth()->user()]);
 
         $invoices = CrmInvoice::query()
             ->where('status', CrmInvoice::STATUS_PAID)
             ->whereBetween('invoice_date', [$start, $end])
-            ->with('lines')
+            ->where(fn ($q) => $q->where('reagent_code', auth()->user()->operatorCode() ?? '-')
+                ->orWhere('discount', 'like', '%'.(auth()->user()->operatorCode() ?? '-')))
+            ->with(['lines', 'customer:id,name'])
             ->limit(5000)
             ->get();
 
@@ -71,10 +69,11 @@ class SalesChart extends Page
                 continue;
             }
 
+            $excluded = CrmCodeList::codes('product_excluded_from_sales');
             $count = $invoices
                 ->filter(static fn (CrmInvoice $invoice) => $invoice->belongsToExten($exten))
                 ->filter(static fn (CrmInvoice $invoice) => $invoice->lines->every(
-                    static fn (CrmInvoiceLine $line) => (int) $line->product_id !== CrmInvoice::EXCLUDED_PRODUCT_ID,
+                    static fn (CrmInvoiceLine $line) => ! in_array((int) $line->product_id, $excluded, true),
                 ))
                 ->pluck('tracking_code')
                 ->unique()
@@ -108,7 +107,7 @@ class SalesChart extends Page
                         'total' => $invoice->total,
                         'conflict' => $conflict !== null,
                         'conflict_tooltip' => $conflict !== null
-                            ? 'کد معرف '.($invoice->reagent_code ?? '').' → '.$operatorNames[$invoice->reagent_code ?? ''].' | کد تخفیف '.($invoice->discount ?? '').' → '.$operatorNames[$conflict['d_owner']]
+                            ? 'کد معرف '.($invoice->reagent_code ?? '').' → '.($operatorNames[$invoice->reagent_code ?? ''] ?? '—').' | کد تخفیف '.($invoice->discount ?? '').' → '.($operatorNames[$conflict['d_owner']] ?? '—')
                             : '',
                     ];
                 })

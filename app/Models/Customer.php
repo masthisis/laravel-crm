@@ -6,6 +6,7 @@ use App\Support\PhoneNormalizer;
 use Database\Factories\CustomerFactory;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Customer extends Model
@@ -33,6 +34,8 @@ class Customer extends Model
         'last_login_at',
         'reminder_at',
         'reminder_operator_id',
+        'reminder_note',
+        'reminder_done_at',
         'wallet',
         'kyc',
         'blocked',
@@ -45,31 +48,15 @@ class Customer extends Model
             'blocked' => 'boolean',
             'last_login_at' => 'datetime',
             'reminder_at' => 'datetime',
+            'reminder_done_at' => 'datetime',
+            'reminder_notified_at' => 'datetime',
         ];
     }
 
-    /** @return HasMany<LeadActivity, $this> */
-    public function activities(): HasMany
+    /** @return BelongsTo<User, $this> the agent the reminder belongs to */
+    public function reminderOperator(): BelongsTo
     {
-        return $this->hasMany(LeadActivity::class)->latest('occurred_at');
-    }
-
-    /** @return HasMany<Order, $this> */
-    public function orders(): HasMany
-    {
-        return $this->hasMany(Order::class)->latest('sold_at');
-    }
-
-    /** @return HasMany<Subscription, $this> */
-    public function subscriptions(): HasMany
-    {
-        return $this->hasMany(Subscription::class)->latest('started_at');
-    }
-
-    /** @return HasMany<Lead, $this> */
-    public function leads(): HasMany
-    {
-        return $this->hasMany(Lead::class);
+        return $this->belongsTo(User::class, 'reminder_operator_id');
     }
 
     /** @return HasMany<LeadContact, $this> */

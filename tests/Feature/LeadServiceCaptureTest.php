@@ -147,3 +147,16 @@ it('widens first and last seen without losing the existing name', function () {
     expect($contact->name)->toBe('Ali')
         ->and($contact->first_seen_at->lt($contact->last_seen_at))->toBeTrue();
 });
+
+it('clips over-long free-text names instead of failing the row', function () {
+    $source = LeadSource::factory()->create(['driver' => 'stored']);
+
+    $result = $this->service->capture($source, [
+        'phone' => '09121234599',
+        'name' => str_repeat('نام خیلی طولانی ', 40),
+        'origin_ref' => '777',
+    ]);
+
+    expect($result->status)->toBe(CaptureResult::CAPTURED)
+        ->and(mb_strlen(LeadEntry::query()->findOrFail($result->entryId)->name))->toBe(255);
+});

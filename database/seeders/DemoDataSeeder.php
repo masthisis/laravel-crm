@@ -2,108 +2,43 @@
 
 namespace Database\Seeders;
 
-use App\Enums\CommissionStatus;
-use App\Enums\LeadStatus;
-use App\Enums\SubscriptionStatus;
-use App\Models\Customer;
-use App\Models\Lead;
+use App\Models\LeadEntry;
 use App\Models\LeadSource;
-use App\Models\Order;
-use App\Models\Product;
-use App\Models\Subscription;
 use App\Models\User;
-use App\Services\CommissionService;
+use App\Services\Leads\LeadCaptureService;
+use App\Services\Leads\ReferralService;
 use App\Support\Roles;
 use Illuminate\Database\Seeder;
 
+/**
+ * Local demo data (SEED_DEMO_DATA=true): one user per role, a few leads
+ * in the system sources and some of them referred to the agents.
+ */
 class DemoDataSeeder extends Seeder
 {
     public function run(): void
     {
-        $agents = User::role(Roles::SALES_STAFF)->get()->all();
-
-        if (count($agents) < 2) {
-            $agentA = User::create(['name' => 'Alice Agent', 'email' => 'alice@example.com', 'password' => 'ChangeMe!2024']);
-            $agentB = User::create(['name' => 'Bob Agent', 'email' => 'bob@example.com', 'password' => 'ChangeMe!2024']);
-            $agentA->assignRole(Roles::SALES_STAFF);
-            $agentB->assignRole(Roles::SALES_STAFF);
-            $agents = [$agentA, $agentB];
+        $users = [
+            [Roles::CRM_MANAGER, 'مدیر CRM', 'crm-manager@example.com', null],
+            [Roles::SALES_AGENT, 'کارشناس فروش', 'sales-agent@example.com', '107'],
+            [Roles::SUPPORT_AGENT, 'کارشناس پشتیبانی', 'support-agent@example.com', '108'],
+        ];
+        foreach ($users as [$role, $name, $email, $exten]) {
+            User::query()->firstOrCreate(['email' => $email], ['name' => $name, 'password' => 'ChangeMe!2024', 'exten' => $exten])->assignRole($role);
         }
 
-        $products = collect([
-            ['name' => 'CRM Starter Pack', 'sku' => 'CRM-START', 'type' => 'one_time', 'price' => 499.00],
-            ['name' => 'CRM Professional', 'sku' => 'CRM-PRO', 'type' => 'one_time', 'price' => 1499.00],
-            ['name' => 'Premium Support (monthly)', 'sku' => 'SUP-MONTHLY', 'type' => 'subscription', 'price' => 99.00, 'billing_interval' => 'monthly'],
-        ])->map(fn ($p) => Product::firstOrCreate(
-            ['sku' => $p['sku']],
-            $p,
-        ));
-
-        $sources = LeadSource::inRandomOrder()->take(4)->get();
-        if ($sources->isEmpty()) {
-            return;
-        }
-
-        $statuses = [LeadStatus::New, LeadStatus::Contacted, LeadStatus::Qualified, LeadStatus::ReEngaged, LeadStatus::Won, LeadStatus::Lost];
-
-        for ($i = 1; $i <= 24; $i++) {
-            $source = $sources->random();
-
-            $lead = Lead::create([
-                'name' => "Demo Lead {$i}",
-                'email' => "lead{$i}@example.com",
-                'phone' => sprintf('+1555%07d', $i),
-                'source_id' => $source->id,
-                'status' => $statuses[$i % count($statuses)],
-                'estimated_value' => random_int(200, 5000),
-                'assigned_agent_id' => $agents[$i % count($agents)]->id,
-                'assigned_at' => now()->subDays(random_int(1, 60)),
-            ]);
-
-            // Every third lead "won": record commission via the rules engine.
-            if ($i % 3 === 0) {
-                app(CommissionService::class)->recordSale($lead, (float) $lead->estimated_value);
+        $capture = app(LeadCaptureService::class);
+        foreach (['starttraining', 'ask', 'webinar', 'lead_from_admin'] as $i => $slug) {
+            $source = LeadSource::query()->where('slug', $slug)->first();
+            for ($n = 1; $n <= 5 && $source !== null; $n++) {
+                $capture->capture($source, ['phone' => sprintf('912%03d%04d', $i, $n), 'name' => "لید نمونه {$i}-{$n}", 'origin_ref' => "demo-{$slug}-{$n}"]);
             }
         }
 
-        // Customers with purchases & subscriptions.
-        $customers = Customer::factory()->count(5)->create();
-
-        foreach ($customers as $index => $customer) {
-            $lead = Lead::whereNotNull('assigned_agent_id')->inRandomOrder()->first();
-            $agent = $lead?->agent ?? $agents[0];
-            $source = $lead?->source ?? $sources->first();
-
-            if ($index % 2 === 0) {
-                $lead->update(['customer_id' => $customer->id]);
-            }
-
-            $product = $products->random();
-
-            $order = Order::create([
-                'customer_id' => $customer->id,
-                'product_id' => $product->id,
-                'agent_id' => $agent->id,
-                'lead_id' => $lead?->id,
-                'source_id' => $source?->id,
-                'amount' => $product->price,
-                'sold_at' => now()->subDays(random_int(1, 120)),
-            ]);
-
-            if ($product->type === 'subscription') {
-                Subscription::create([
-                    'customer_id' => $customer->id,
-                    'product_id' => $product->id,
-                    'order_id' => $order->id,
-                    'status' => SubscriptionStatus::Active,
-                    'amount' => $product->price,
-                    'interval' => 'monthly',
-                    'started_at' => $order->sold_at,
-                ]);
-            }
+        $agents = User::query()->eligibleOperators()->pluck('id')->all();
+        $starttraining = LeadSource::query()->where('slug', 'starttraining')->first();
+        if ($agents !== [] && $starttraining !== null) {
+            app(ReferralService::class)->assign($starttraining, LeadEntry::query()->where('source_id', $starttraining->id)->pluck('id')->all(), $agents, 'round_robin', null, true);
         }
-
-        $this->command?->info('Demo data seeded: 24 leads (8 won with commissions), 5 customers with orders/subscriptions.');
-        $this->command?->warn('Note: commissions created here stay '.CommissionStatus::Pending->getLabel().' until an admin approves them.');
     }
 }

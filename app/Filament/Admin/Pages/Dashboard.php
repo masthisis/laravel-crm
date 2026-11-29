@@ -4,12 +4,15 @@ namespace App\Filament\Admin\Pages;
 
 use App\Filament\Admin\Widgets\AgentPerformanceWidget;
 use App\Filament\Admin\Widgets\LeadsBySourceChart;
-use App\Filament\Admin\Widgets\RevenueBySourceChart;
 use App\Filament\Admin\Widgets\StatsOverviewWidget;
 use Filament\Pages\Dashboard as BaseDashboard;
 
 class Dashboard extends BaseDashboard
 {
+    protected static ?string $title = 'داشبورد';
+
+    protected static ?string $navigationLabel = 'داشبورد';
+
     public function getColumns(): int|string|array
     {
         return 2;
@@ -20,7 +23,6 @@ class Dashboard extends BaseDashboard
         return [
             StatsOverviewWidget::class,
             LeadsBySourceChart::class,
-            RevenueBySourceChart::class,
             AgentPerformanceWidget::class,
         ];
     }

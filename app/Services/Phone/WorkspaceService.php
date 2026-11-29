@@ -5,12 +5,14 @@ namespace App\Services\Phone;
 use App\Models\CrmNote;
 use App\Models\CrmNoteReply;
 use App\Models\CrmOncall;
-use App\Models\CrmSmsMessage;
 use App\Models\Customer;
 use App\Models\LeadContact;
 use App\Models\User;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Log;
+use App\Services\Customers\CustomerIdentityResolver;
+use App\Support\Jalali;
+use App\Support\Persian;
+use App\Support\PhoneNormalizer;
+use App\Support\Roles;
 
 /**
  * Operator workspace actions (spec 04 §3.3, §3.5, §3.7): notes with
@@ -20,12 +22,17 @@ use Illuminate\Support\Facades\Log;
 class WorkspaceService
 {
     /**
-     * Add a note (POST add_new_ticket per 04 §3.3).
+     * Add a note (POST add_new_ticket per 04 §3.3). It attaches to a lead: the explicit one from a lead context
+     * (board card, lead page), else the lead of the customer's phones, else none.
      */
-    public function addNote(int $customerId, User $operator, string $subject, string $content, ?int $departmentId = null, ?int $categoryId = null, int $status = CrmNote::STATUS_NOTE): CrmNote
+    public function addNote(int $customerId, User $operator, string $subject, string $content, ?int $departmentId = null, ?int $categoryId = null, int $status = CrmNote::STATUS_NOTE, ?int $leadContactId = null, ?int $referralId = null): CrmNote
     {
+        $leadContactId ??= $this->leadFor($customerId)?->id;
+
         $note = CrmNote::create([
             'customer_id' => $customerId,
+            'lead_contact_id' => $leadContactId,
+            'crm_referral_id' => $referralId,
             'operator_id' => $operator->id,
             'subject' => mb_substr($subject, 0, 255),
             'department_id' => $departmentId,
@@ -39,6 +46,43 @@ class WorkspaceService
         $this->reply($note, $operator, $content);
 
         return $note;
+    }
+
+    private function leadFor(int $customerId): ?LeadContact
+    {
+        $c = Customer::query()->find($customerId, ['id', 'phone', 'phone2', 'phone3']);
+        if ($c === null) {
+            return null;
+        }
+
+        return LeadContact::forPhones(array_map(fn ($p) => PhoneNormalizer::canonical($p), [$c->phone, $c->phone2, $c->phone3]), $c->id);
+    }
+
+    /**
+     * «یادداشت‌های لید» for the note dialogs: this lead's notes, newest first (own for agents, everyone's for
+     * admins, with the author), the first message trimmed. Two queries.
+     *
+     * @return list<array{id: int, subject: string, text: string, when: string, author?: string}>
+     */
+    public function leadNotes(User $viewer, ?int $leadContactId, int $limit = 20): array
+    {
+        if ($leadContactId === null) {
+            return [];
+        }
+        $admin = Roles::isAdmin($viewer);
+
+        return CrmNote::query()->where('lead_contact_id', $leadContactId)->visibleTo($viewer)
+            ->select('crm_notes.id', 'crm_notes.subject', 'crm_notes.created_at', 'crm_notes.operator_id')
+            ->addSelect(['first_message' => CrmNoteReply::query()->select('message')->whereColumn('crm_note_id', 'crm_notes.id')->orderBy('id')->limit(1)])
+            ->when($admin, fn ($q) => $q->with('operator:id,name'))
+            ->orderByDesc('created_at')->orderByDesc('id')->limit($limit)->get()
+            ->map(fn (CrmNote $n) => array_filter([
+                'id' => $n->id,
+                'subject' => $n->subject,
+                'text' => mb_strimwidth((string) $n->first_message, 0, 300, '…'),
+                'when' => Persian::toPersian(Jalali::format($n->created_at, 'Y/m/d H:i')),
+                'author' => $admin ? ($n->operator?->name ?? '—') : null,
+            ], fn ($v) => $v !== null))->all();
     }
 
     /** Reply to a note (04 §3.3 note view) — no debug dumps (11 #14). */
@@ -60,84 +104,19 @@ class WorkspaceService
      */
     public function recordOutcome(CrmOncall $oncall, User $operator, int $statusId, string $content): void
     {
-        $this->addNote(
-            customerId: $this->customerIdForPhone($oncall->phone) ?? 0,
-            operator: $operator,
-            subject: 'وضعیت تماس',
-            content: $content !== '' ? $content : ('نتیجه تماس: '.$statusId),
-            status: CrmNote::STATUS_CALL_NOTE,
-        );
+        // The note hangs on the customer row of this phone (created on first use); a malformed phone gets no note.
+        $customer = app(CustomerIdentityResolver::class)->ensureForPhone($oncall->phone, $operator->id);
+        if ($customer !== null) {
+            $this->addNote(
+                leadContactId: LeadContact::forPhones([PhoneNormalizer::canonical($oncall->phone)])?->id,
+                customerId: $customer->id,
+                operator: $operator,
+                subject: 'وضعیت تماس',
+                content: $content !== '' ? $content : ('نتیجه تماس: '.$statusId),
+                status: CrmNote::STATUS_CALL_NOTE,
+            );
+        }
 
         $oncall->fill(['status' => $statusId])->save();
-    }
-
-    /**
-     * Send an SMS through the provider and log it (04 §3.5). When no
-     * provider is configured the message is stored as 'logged' only.
-     */
-    public function sendSms(string $phone, string $body, ?User $operator = null, ?int $referralId = null, ?int $template = null): CrmSmsMessage
-    {
-        $message = CrmSmsMessage::create([
-            'phone' => $phone,
-            'operator_id' => $operator?->id,
-            'referral_id' => $referralId,
-            'template' => $template,
-            'body' => $body,
-            'parts' => CrmSmsMessage::partsFor($body),
-            'status' => 'pending',
-        ]);
-
-        $endpoint = config('crm.sms.endpoint');
-        $apiKey = config('crm.sms.api_key');
-
-        if ($endpoint === null || $apiKey === null) {
-            // No provider configured — keep it logged, do not pretend.
-            $message->fill(['status' => 'logged'])->save();
-
-            return $message;
-        }
-
-        try {
-            $response = Http::timeout(10)->post($endpoint, [
-                'apiKey' => $apiKey,
-                'mobile' => $phone,
-                'text' => $body,
-            ]);
-
-            $message->fill([
-                'status' => $response->successful() ? 'sent' : 'failed',
-                'provider_reference' => (string) $response->json('data.messageId', ''),
-            ])->save();
-        } catch (\Throwable $e) {
-            Log::warning('SMS send failed', ['phone' => $phone, 'error' => $e->getMessage()]);
-            $message->fill(['status' => 'failed'])->save();
-        }
-
-        return $message;
-    }
-
-    /** The three hard-coded templates of ارجاع روز (04 §3.5). */
-    public static function smsTemplates(string $operatorName): array
-    {
-        return [
-            1 => [
-                'label' => 'معرفی ویدیو',
-                'body' => "سلام، من {$operatorName} هستم از تیم علیرضا مهرابی؛ لطفاً این ویدیو را ببینید تا با اپلیکیشن آرم اینوست آشنا شوید.",
-            ],
-            2 => [
-                'label' => 'کد تخفیف و لینک ثبت‌نام',
-                'body' => 'سلام؛ کد تخفیف اختصاصی شما: {code} — لینک ثبت‌نام: {link}',
-            ],
-            3 => [
-                'label' => 'تماس بی‌پاسخ',
-                'body' => "سلام، {$operatorName} هستم؛ تماس شما را دریافت کردم اما پاسخ ندادید. لطفاً در اولین فرصت با من تماس بگیرید.",
-            ],
-        ];
-    }
-
-    private function customerIdForPhone(string $phone): ?int
-    {
-        return LeadContact::query()->where('phone', $phone)->value('customer_id')
-            ?? Customer::query()->where('phone', $phone)->value('id');
     }
 }

@@ -76,7 +76,26 @@ return [
             'engine' => null,
             'options' => extension_loaded('pdo_mysql') ? array_filter([
                 PDO::MYSQL_ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),
+                // Fail fast when alireza3_new is unreachable instead of hanging the page on the OS connect timeout.
+                PDO::ATTR_TIMEOUT => (int) env('LEGACY_DB_CONNECT_TIMEOUT', 3),
             ]) : [],
+        ],
+
+        // Same database, a user with write rights on the tables the
+        // پرونده مشتری actions change (spec 07 §4). Unused until one runs.
+        'legacy_write' => [
+            'driver' => 'mariadb',
+            'host' => env('LEGACY_DB_WRITE_HOST', env('LEGACY_DB_HOST', '127.0.0.1')),
+            'port' => env('LEGACY_DB_WRITE_PORT', env('LEGACY_DB_PORT', '3306')),
+            'database' => env('LEGACY_DB_WRITE_DATABASE', env('LEGACY_DB_DATABASE', 'alireza3_new')),
+            'username' => env('LEGACY_DB_WRITE_USERNAME', 'crm_writer'),
+            'password' => env('LEGACY_DB_WRITE_PASSWORD', ''),
+            'charset' => 'utf8mb4',
+            'collation' => 'utf8mb4_unicode_ci',
+            'prefix' => '',
+            'prefix_indexes' => true,
+            'strict' => true,
+            'engine' => null,
         ],
 
         'pgsql' => [

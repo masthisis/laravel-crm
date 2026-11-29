@@ -5,6 +5,7 @@ namespace App\Filament\Agent\Pages;
 use App\Models\CommissionEarning;
 use App\Models\CommissionPayout;
 use App\Models\Customer;
+use App\Services\Commission\AgentSalesReport;
 use App\Support\Jalali;
 use App\Support\Persian;
 use Filament\Pages\Page;
@@ -18,11 +19,9 @@ class MyEarnings extends Page
 {
     protected static ?string $navigationIcon = 'heroicon-o-currency-dollar';
 
-    protected static ?string $navigationGroup = 'پورسانت';
+    protected static ?string $title = 'پورسانت';
 
-    protected static ?string $title = 'پورسانت من';
-
-    protected static ?int $navigationSort = 2;
+    protected static ?int $navigationSort = 8;
 
     protected static string $view = 'filament.agent.pages.my-earnings';
 
@@ -42,6 +41,11 @@ class MyEarnings extends Page
         $this->loadRows();
     }
 
+    public function updatedViewMode(): void
+    {
+        $this->loadRows();
+    }
+
     public function loadRows(): void
     {
         $query = CommissionEarning::query()->where('agent_id', auth()->id());
@@ -52,10 +56,13 @@ class MyEarnings extends Page
             $query->where('month', $this->previousMonth());
         }
 
-        $rows = $query->orderByDesc('paid_at')->get();
+        // The list shows the latest 300; totals below come from the report query, so they stay exact.
+        $review = (clone $query)->where('status', 'review')->count();
+        $rows = $query->orderByDesc('paid_at')->limit(300)->get();
+        $names = Customer::query()->whereIn('id', $rows->pluck('customer_id')->filter()->unique()->values())->pluck('name', 'id');
 
         $this->rows = $rows->map(static fn (CommissionEarning $e) => [
-            'customer' => Customer::query()->whereKey($e->customer_id)->value('name') ?? 'ناشناس',
+            'customer' => $names[$e->customer_id] ?? 'ناشناس',
             'code' => $e->discount_code,
             'source' => $e->source_name ?? '—',
             'rate' => Persian::toPersian((string) $e->rate).'٪',
@@ -65,12 +72,17 @@ class MyEarnings extends Page
             'month' => $e->month,
         ])->all();
 
-        $this->totals = [
-            'earned' => (int) $rows->where('status', 'ok')->sum('amount'),
-            'review' => $rows->where('status', 'review')->count(),
-            'by_type' => $rows->groupBy(static fn (CommissionEarning $e) => $e->source_name ?? 'پیش‌فرض')
-                ->map(static fn ($group) => ['count' => $group->count(), 'amount' => (int) $group->sum('amount')])
-                ->all(),
+        $month = match ($this->view_mode) {
+            'current' => $this->month,
+            'previous' => $this->previousMonth(),
+            default => null,
+        };
+        $bySource = app(AgentSalesReport::class)->bySource($month, auth()->id());
+
+        // Own figures only: what this agent sold and earned, «به تفکیک منبع لید».
+        $this->totals = AgentSalesReport::total($bySource) + [
+            'review' => $review,
+            'by_source' => $bySource,
         ];
 
         $this->payoutHistory = CommissionPayout::query()

@@ -7,15 +7,12 @@ use App\Models\LeadContact;
 use App\Models\LeadEntry;
 use App\Models\LeadReferralContext;
 use App\Models\LeadSource;
-use App\Support\PhoneNormalizer;
 use Illuminate\Support\Carbon;
-use Illuminate\Support\Facades\Schema;
 
 /**
  * Engagement tags (spec 05 §8): «اولین تعامل» (first), «تعامل مجدد»
- * (latest) and «منبع ارجاع» (trigger). Engagement events are every
- * stored entry plus every identified UTM visit (the UTM half lands with
- * the UtmService tables; entries are always available).
+ * (latest) and «منبع ارجاع» (trigger). Engagement events are the
+ * contact's stored entries (UTM visits belong to the marketing service).
  */
 class EngagementService
 {
@@ -37,14 +34,6 @@ class EngagementService
                 'at' => $entry->captured_at ?? Carbon::parse($entry->created_at),
                 'ref' => 'entry:'.$entry->id,
             ];
-        }
-
-        // Identified UTM visits count as engagements too (05 §8). The
-        // utm_records table ships with the UtmService part of the build.
-        if (Schema::hasTable('utm_records')) {
-            $utmEvents = $this->utmEvents($contact);
-            $events = [...$events, ...$utmEvents];
-            usort($events, static fn ($a, $b) => $a['at'] <=> $b['at']);
         }
 
         return $events;
@@ -145,8 +134,7 @@ class EngagementService
     }
 
     /**
-     * Trigger label for a referral row: the entry, the invoice (for the
-     * unpaid-invoices source) or the segment — used by «منبع ارجاع».
+     * Trigger label for a referral row (the entry it came from) — used by «منبع ارجاع».
      *
      * @return array{label: string, ref: string}|null
      */
@@ -159,39 +147,5 @@ class EngagementService
         }
 
         return null;
-    }
-
-    /**
-     * UTM visit events (label `UTM · <link name>`, at = created_at
-     * converted from UTC to Tehran — spec 05 §8).
-     *
-     * @return list<array{label: string, at: Carbon, ref: string}>
-     */
-    private function utmEvents(LeadContact $contact): array
-    {
-        $canonical = PhoneNormalizer::canonical($contact->phone);
-        if ($canonical === null) {
-            return [];
-        }
-
-        $rows = \DB::table('utm_records')
-            ->where(function ($query) use ($contact, $canonical) {
-                $query->where('phone', $canonical)
-                    ->orWhere('user_id', $contact->customer_id);
-            })
-            ->whereNotNull('identified_at')
-            ->orderBy('created_at')
-            ->get();
-
-        $events = [];
-        foreach ($rows as $row) {
-            $events[] = [
-                'label' => 'UTM · '.($row->display_name ?? ($row->utm_campaign ?? 'campaign')),
-                'at' => Carbon::parse($row->created_at)->timezone(config('crm.lead_service.timezone', 'Asia/Tehran')),
-                'ref' => 'utm:'.$row->id,
-            ];
-        }
-
-        return $events;
     }
 }

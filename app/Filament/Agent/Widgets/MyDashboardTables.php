@@ -2,6 +2,8 @@
 
 namespace App\Filament\Agent\Widgets;
 
+use App\Filament\Agent\Pages\CallLogs;
+use App\Filament\Agent\Pages\Notes;
 use App\Models\CrmCallLog;
 use App\Models\CrmDepartment;
 use App\Models\CrmInvoice;
@@ -23,6 +25,8 @@ class MyDashboardTables extends Widget
 
     protected static string $view = 'filament.agent.widgets.dashboard-table';
 
+    protected static bool $isLazy = false;
+
     public string $panel = 'invoices';
 
     public function getHeading(): string
@@ -34,19 +38,33 @@ class MyDashboardTables extends Widget
         };
     }
 
+    /** The full list this panel previews, named by its page's own title. @return array{url: string, label: string}|null */
+    public function fullPage(): ?array
+    {
+        $page = match ($this->panel) {
+            'calls' => CallLogs::class,
+            'notes' => Notes::class,
+            default => null,
+        };
+
+        return $page === null ? null : ['url' => $page::getUrl(), 'label' => $page::getNavigationLabel()];
+    }
+
     /** @return list<array<string, mixed>> */
     public function rows(): array
     {
         $exten = auth()->user()->operatorCode() ?? '';
-        $contacts = LeadContact::query()->pluck('name', 'phone');
         $operators = User::query()->pluck('name', 'exten');
 
         if ($this->panel === 'invoices') {
-            // ExtenSalesCond (04 §3.1), scoped recordsTotal (11 #13).
+            // ExtenSalesCond (04 §3.1), scoped recordsTotal (11 #13): narrowed in SQL to this
+            // agent's codes first, then checked exactly; limiting before that hid most of them.
             return CrmInvoice::query()
                 ->unpaidForDashboard()
+                ->where(fn ($q) => $q->where('reagent_code', $exten !== '' ? $exten : '-')->orWhere('discount', 'like', '%'.($exten !== '' ? $exten : '-')))
+                ->with(['lines', 'customer'])
                 ->orderByDesc('id')
-                ->limit(200)
+                ->limit(1000)
                 ->get()
                 ->filter(static fn (CrmInvoice $invoice) => $invoice->belongsToExten($exten))
                 ->take(200)
@@ -70,11 +88,10 @@ class MyDashboardTables extends Widget
         }
 
         if ($this->panel === 'calls') {
-            return CrmCallLog::query()
-                ->where('exten', $exten)
-                ->orderByDesc('called_at')
-                ->limit(40)
-                ->get()
+            $calls = CrmCallLog::query()->where('exten', $exten)->orderByDesc('called_at')->limit(40)->get();
+            $contacts = LeadContact::query()->whereIn('phone', $calls->pluck('phone')->filter()->unique())->pluck('name', 'phone');
+
+            return $calls
                 ->map(static fn (CrmCallLog $call) => [
                     'name' => $contacts[$call->phone ?? ''] ?? 'ناشناس',
                     'phone' => $call->phone,
@@ -88,20 +105,20 @@ class MyDashboardTables extends Widget
                 ->all();
         }
 
-        return CrmNote::query()
-            ->where('operator_id', auth()->id())
-            ->orderByDesc('created_at')
-            ->limit(40)
-            ->get()
-            ->map(static fn (CrmNote $note) => [
-                'customer' => Customer::query()->whereKey($note->customer_id)->value('name') ?? '—',
-                'subject' => $note->subject,
-                'created' => Jalali::format($note->created_at),
-                'updated' => Jalali::format($note->updated_at),
-                'department' => CrmDepartment::query()->whereKey($note->department_id)->value('name') ?? '—',
-                'operator' => User::query()->whereKey($note->operator_id)->value('name') ?? '—',
-            ])
-            ->all();
+        $notes = CrmNote::query()->where('operator_id', auth()->id())->orderByDesc('created_at')->limit(40)->get();
+        // Names in three set queries, not three per row.
+        $customers = Customer::query()->whereIn('id', $notes->pluck('customer_id'))->pluck('name', 'id');
+        $departments = CrmDepartment::query()->whereIn('id', $notes->pluck('department_id')->filter())->pluck('name', 'id');
+        $operators = User::query()->whereIn('id', $notes->pluck('operator_id'))->pluck('name', 'id');
+
+        return $notes->map(static fn (CrmNote $note) => [
+            'customer' => $customers[$note->customer_id] ?? '—',
+            'subject' => $note->subject,
+            'created' => Jalali::format($note->created_at),
+            'updated' => Jalali::format($note->updated_at),
+            'department' => $departments[$note->department_id] ?? '—',
+            'operator' => $operators[$note->operator_id] ?? '—',
+        ])->all();
     }
 
     /** @return list<string> */

@@ -2,48 +2,42 @@
 
 namespace App\Console\Commands;
 
+use App\Filament\Agent\Pages\Reminders;
 use App\Models\User;
+use App\Services\Agent\ReminderAgenda;
 use App\Support\Roles;
+use Filament\Notifications\Actions\Action;
 use Filament\Notifications\Notification;
 use Illuminate\Console\Command;
 
 /**
- * Notifies every sales agent (database notification) about their due
- * and overdue follow-ups. Scheduled daily in the morning — no email
- * infrastructure required.
+ * Morning digest: each agent's due reminders («یاداوری های روزانه»,
+ * spec 04 §3.6) as a panel notification.
  */
 class SendFollowUpDigestCommand extends Command
 {
     protected $signature = 'crm:send-followup-digest';
 
-    protected $description = 'Notify agents about due and overdue follow-ups (database notifications)';
+    protected $description = 'ارسال خلاصه یادآوری‌های امروز برای هر کارشناس';
 
     public function handle(): int
     {
-        $notified = 0;
+        // Overdue + today, not done: the same number as the page and the dashboard (ReminderAgenda).
+        $agenda = app(ReminderAgenda::class);
+        $agents = User::query()->role(Roles::agents())->where('is_active', true)->get()
+            ->map(fn (User $a) => [$a, $agenda->dueCount($a)])->filter(fn (array $p) => $p[1] > 0);
 
-        User::query()
-            ->role(Roles::SALES_STAFF)
-            ->where('is_active', true)
-            ->withCount([
-                'agentLeads as due_follow_ups_count' => fn ($query) => $query->where('follow_up_at', '<=', now())->open(),
-            ])
-            ->get()
-            ->filter(fn (User $agent) => (int) $agent->getAttribute('due_follow_ups_count') > 0)
-            ->each(function (User $agent) use (&$notified) {
-                $count = (int) $agent->getAttribute('due_follow_ups_count');
+        foreach ($agents as [$agent, $count]) {
 
-                Notification::make()
-                    ->title("You have {$count} follow-up".($count === 1 ? '' : 's').' due')
-                    ->icon('heroicon-o-phone')
-                    ->color($count > 5 ? 'danger' : 'warning')
-                    ->body('Open your pipeline and use the "Follow-ups due" filter to work through them.')
-                    ->sendToDatabase($agent);
+            Notification::make()
+                ->title("{$count} یادآوری برای امروز")
+                ->icon('heroicon-o-phone')
+                ->color($count > 5 ? 'danger' : 'warning')
+                ->actions([Action::make('open')->label('یاداوری های روزانه')->url(Reminders::getUrl(panel: 'agent'))])
+                ->sendToDatabase($agent, isEventDispatched: true);
+        }
 
-                $notified++;
-            });
-
-        $this->info("Follow-up digest sent to {$notified} agent(s).");
+        $this->info("خلاصه یادآوری‌ها برای {$agents->count()} کارشناس ارسال شد.");
 
         return self::SUCCESS;
     }

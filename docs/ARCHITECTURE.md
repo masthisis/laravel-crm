@@ -1,126 +1,107 @@
 # Architecture
 
+The CRM replaces the legacy operator CRM (`/crm`), LeadService and
+CustomerService of the ARM Invest platform. The legacy behaviour it
+reproduces is specified in `crm-laravel-docs/` (cited below as "spec NN").
+
 ## 1. Stack
 
 ```
-┌────────────┐   ┌─────────────────────────────────────────────┐
-│   nginx    │──▶│  PHP-FPM  Laravel 12 + Filament 3           │
-│ (static /  │   │  ├── Admin panel   /admin  (super_admin,    │
-│  fastcgi)  │   │  │                          admin)          │
-└────────────┘   │  ├── Agent panel   /agent  (sales_staff,    │
-                 │  │                          super_admin)    │
-┌────────────┐   │  ├── API  /api/leads  (token auth)          │
-│ PostgreSQL │◀──│  ├── Embed /embed/leads/{integration}       │
-│  or MySQL  │   │  └── Queue worker / scheduler (same image)  │
-└────────────┘   └───────────────┬─────────────────────────────┘
-┌────────────┐                   │
-│   Redis    │◀──────────────────┘  cache / queues / sessions
-└────────────┘
+┌────────────┐   ┌──────────────────────────────────────────────┐
+│   nginx    │──▶│  PHP-FPM  Laravel 12 + Filament 3            │
+└────────────┘   │  ├── Admin panel /admin  (مدیر فروش, مدیر CRM) │
+                 │  ├── Agent panel /agent  (کارشناس فروش,       │
+┌────────────┐   │  │                        کارشناس پشتیبانی)  │
+│ PostgreSQL │◀──│  ├── API /api/leads, /api/events, /api/pbx    │
+│ (CRM data) │   │  └── scheduler: poll, purchase sync, digest  │
+└────────────┘   └──────┬──────────────────────┬────────────────┘
+                        │ read-only            │ HTTP
+                 ┌──────▼───────┐       ┌──────▼─────────────┐
+                 │ legacy MariaDB│      │ PWA (arm-invest)   │
+                 │ alireza3_new  │      │ /impersonation/... │
+                 └───────────────┘      └────────────────────┘
 ```
 
-## 2. Domain model
+## 2. Where leads come from
+
+Only from sources the managers set (spec 05 §2–3):
+
+1. **Adapters (automatic)**: the nine legacy lead tables
+   (`LegacyLeadRegistry`), polled by `crm:poll-legacy` and copied once by
+   `crm:copy-legacy-leads`; signed events on `/api/events`; webhook and
+   embedded-form integrations on `/api/leads`; the external-DB sync.
+2. **File import** («ورود از فایل») into an existing source.
+3. **«لید جدید»**: one lead typed into an existing source.
+
+Every path ends in `LeadCaptureService::capture()`: one contact per
+canonical phone (`lead_contacts`), one entry per submission
+(`lead_entries`, idempotent on `(source, origin_ref)`). There is no
+segment builder: picking arbitrary users as leads is deliberately not
+possible. A future marketing service will be one more adapter.
+
+`LegacyLeadPurchaseSync` copies what each lead bought from the legacy
+orders onto `lead_contacts` (on every paid invoice event, and nightly
+via `crm:sync-lead-purchases`), so lists and conversion read local columns.
+
+## 3. ارجاع (assignment) and the agent's work
+
+`ReferralService` (spec 05 §5): per source, single or round robin, a
+30-day duplicate check unless forced, one transaction writing the
+referral (`crm_referrals`, the agent's «ارجاع روز»), the assignment
+history (`lead_assignments`) and the contact's owner. Agents are notified
+in the panel. Deactivating an agent hands their open referrals to others
+or releases them (`handOver`).
+
+## 4. The legacy data service (`app/Services/Legacy`)
+
+The only code allowed to touch the legacy DB (a unit test enforces it).
+
+| Class | Job |
+|---|---|
+| `LegacyGateway` | Connection, on/off switch, `SET STATEMENT max_statement_time` on every read (MariaDB error 1969 → `LegacyQueryTimeout`), writes on the separate `legacy_write` connection |
+| `LegacyLeadRegistry`, `LegacyLeadTable` | The legacy lead tables and their column maps, defined once |
+| `LegacyCursorReader` | Id-cursor pages and status windows read to the end by (update time, id) |
+| `LegacyLeadReader` | Lead tables → normalized records (shared by copy and poll) |
+| `Repositories\*` | Users (safe columns, phone in any notation), commerce, products (cached, no CRUD), subscriptions, support tickets, app activity, operators |
+
+Callers own their cursors and never advance one on a timeout.
+
+## 5. پرونده مشتری (spec 07)
+
+`CustomerFileService` composes the legacy repositories with the CRM's own
+notes, calls, referrals, lead sources and audit log; one page per panel
+(`ShowsCustomerFile`) with lazily loaded tabs, each failing on its own.
+Actions, each a permission and each written to `customer_admin_log`:
+edit user, pay installment, reply to ticket (`LegacyCustomerWriter`), and
+«ورود به‌جای کاربر» through the PWA's own link API (`PwaImpersonationClient`).
+
+## 6. Roles and money
+
+| | مدیر فروش | مدیر CRM | کارشناس فروش / پشتیبانی |
+|---|---|---|---|
+| Panel | admin | admin | agent |
+| Lead list, «لید جدید», ورود از فایل, ارجاع | yes | yes | — (own «ارجاع روز») |
+| Sources, commission %, integrations, users | yes | no | no |
+| گزارش نرخ تبدیل | all agents | all agents | own |
+| Sales and پورسانت | per agent, per lead source, «جمع کل» | no | own only |
+| پرونده مشتری | all actions | view, impersonate | view, impersonate, ticket reply; amounts only for own customers |
+
+Permissions are seeded by `RolesAndPermissionsSeeder` and checked with
+`can()` in every screen and inside the writers. Money exists only as
+agent-attributed sales (`commission_earnings`, `AgentSalesReport`); no
+screen sums the platform's income.
+
+## 7. Testing
+
+Pest, sqlite in memory by default; the suite also passes on PostgreSQL.
+`Tests\Concerns\UsesLegacyDatabase` gives the legacy connection a sqlite
+double built from `tests/Fixtures/legacy_schema.php` (column lists of the
+real legacy tables). Run inside the app container:
 
 ```
-LeadSource ──< LeadIntegration        # capture integrations (token → source)
-LeadSource ──< Lead                   # original source
-LeadSource ──< Lead (re_engaged)      # re-engagement source
-LeadSource ──< Lead (sold)            # closing source
-Lead ──< LeadActivity                # call/email/meeting log
-Lead ──< Commission                  # agent payout per sale
-CommissionRule                       # rate × source combination (null = wildcard)
-User ──(roles)── super_admin / admin / sales_staff
-User ──< Lead (assigned_agent)       # assignment (single / distributed batches)
-Customer ──< Order ──> Product       # purchase history
-Customer ──< Subscription            # recurring products
-AssignmentBatch                      # import/assignment audit trail
+docker compose exec -e DB_CONNECTION=sqlite -e DB_DATABASE=:memory: -e APP_ENV=testing \
+  -e QUEUE_CONNECTION=sync -e SESSION_DRIVER=array -e CACHE_STORE=array app php artisan test
 ```
 
-Key enums: `LeadStatus` (new → contacted → qualified → re_engaged → won/lost),
-`SourceType`, `IntegrationDriver`, `CommissionStatus` (pending → approved → paid),
-`AssignmentStrategy`, `ProductType`, `SubscriptionStatus`, `ActivityType`.
-
-## 3. Commission rules engine (`App\Services\CommissionService`)
-
-A rule matches a lead when **every source it defines equals the lead's**
-corresponding source. `NULL` on a rule source is a wildcard.
-
-Specificity scoring (higher wins):
-
-| Rule field | Matches lead field | Points |
-| --- | --- | --- |
-| `original_source_id` | `lead.source_id` | +4 |
-| `re_engaged_source_id` | `lead.re_engaged_source_id` | +2 |
-| `sold_source_id` | `lead.sold_source_id` | +2 |
-
-Ties → higher `priority` → newest. `recordSale()` transitions the lead to
-`won`, snapshots the source chain onto the commission and stores
-`amount = sold_amount × rate / 100` (rounded per `CRM_COMMISSION_ROUNDING`).
-Idempotent: a lead can only have one commission.
-
-Examples:
-
-| Rule | Meaning |
-| --- | --- |
-| original=Blog, re=Facebook, rate 25% | Blog lead that came back via Facebook Ads pays 25% |
-| original=Blog, rate 15% | any Blog lead pays 15% |
-| all empty, rate 10% | wildcard fallback for everything else |
-
-## 4. Lead capture & re-engagement flow
-
-```
-External system ──POST /api/leads──▶ token ─▶ LeadIntegration ─▶ source
-                                     │
-             phone already open? ─────┤
-                │ yes                 │ no
-       same source?                   ▼
-        │ yes: 200 duplicate    create Lead (new)
-        │ no:  set re_engaged_source_id,
-        │      status=re_engaged → commission rules can react
-```
-
-Embeddable forms (`/embed/leads/{id}`) and the external-DB sync command
-(`crm:sync-external-leads`, hourly, idempotent by external ref) feed the same
-pipeline. New drivers only need the token + POST — see `docs/RUNNING.md` §4.4.
-
-## 5. Assignment
-
-`LeadAssignmentService` implements two strategies used by both the import page
-and table bulk actions:
-
-- **single** — all leads to one agent (`AssignmentBatch` records it);
-- **distribute** — balanced round-robin: agents with fewer *open* leads get
-  leads first, so the workload evens out (checked before each assignment).
-
-## 6. Authorization
-
-| Ability | super_admin | admin | sales_staff |
-| --- | --- | --- | --- |
-| Admin panel | yes | yes | no |
-| Agent panel | yes | no | yes |
-| Leads (all, CRUD, import, assign) | yes | yes | own only (via policy + query scope) |
-| Commissions approve/pay | yes | yes | view own only |
-| Customers 360 | yes | yes | read |
-| Products / orders / subscriptions / users / sources / rules | yes | yes | no |
-
-`super_admin` bypasses all gates (`Gate::before`); spatie/laravel-permission
-seeds the roles/permissions; panel access is gated by `User::canAccessPanel()`.
-
-## 7. Filament panels
-
-- `AdminPanelProvider` — discovers `app/Filament/Admin/**` (resources, pages,
-  widgets). Custom dashboard page composes the analytics widgets.
-- `AgentPanelProvider` — discovers `app/Filament/Agent/**`. Lead resources
-  scope queries to `assigned_agent_id = auth::id()`; the customer resource
-  reuses the shared customer-360 infolist.
-
-## 8. Testing strategy
-
-- `tests/Unit/CommissionServiceTest` — rule matching matrix (specificity,
-  wildcards, fallback, duplicate sale protection).
-- `tests/Feature/LeadCaptureApiTest` — webhook auth, validation, dedupe,
-  re-engagement, embed form.
-- `tests/Feature/LeadAssignmentTest` — single/even distribution incl. remainders.
-- `tests/Feature/PanelAccessTest` — role ↔ panel matrix.
-
-CI runs the suite on PHP 8.3 and 8.4 with an in-memory SQLite database;
-migrations are provider-neutral (PostgreSQL and MySQL both covered).
+The container's own `DB_*` variables point at the dev database; without
+these overrides `RefreshDatabase` wipes it.

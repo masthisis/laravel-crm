@@ -40,6 +40,10 @@ class CrmReferral extends Model
         'entry_id',
         'referred_at',
         'closed_at',
+        'legacy_id',
+        'stage',
+        'stage_at',
+        'follow_up_at',
     ];
 
     protected function casts(): array
@@ -47,6 +51,9 @@ class CrmReferral extends Model
         return [
             'referred_at' => 'datetime',
             'closed_at' => 'datetime',
+            'stage_at' => 'datetime',
+            'follow_up_at' => 'datetime',
+            'follow_up_notified_at' => 'datetime',
         ];
     }
 

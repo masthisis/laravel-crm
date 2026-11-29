@@ -33,12 +33,6 @@ class CrmInvoice extends Model
 
     public const STATUS_DELETED = 11;
 
-    /** Payment types 8/9 (BazaarPay/Myket) treat status 3 as unpaid. */
-    public const FAILED_CHECKOUT_PAY_TYPES = [8, 9];
-
-    /** Products excluded from every CRM sales count (11 #24). */
-    public const EXCLUDED_PRODUCT_ID = 22;
-
     protected $fillable = [
         'legacy_id',
         'customer_id',
@@ -87,7 +81,7 @@ class CrmInvoice extends Model
     public function isFailedCheckout(): bool
     {
         return (int) $this->status === self::STATUS_PREPARING
-            && in_array((int) ($this->pay_type ?? 0), self::FAILED_CHECKOUT_PAY_TYPES, true);
+            && in_array((int) ($this->pay_type ?? 0), CrmCodeList::codes('pay_type_failed_checkout'), true);
     }
 
     /**

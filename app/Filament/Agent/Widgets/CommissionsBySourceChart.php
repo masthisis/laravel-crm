@@ -2,61 +2,51 @@
 
 namespace App\Filament\Agent\Widgets;
 
-use App\Models\Commission;
+use App\Filament\Concerns\AnalyticsChart;
+use App\Services\Commission\AgentSalesReport;
+use App\Support\Jalali;
 use Filament\Widgets\ChartWidget;
+use Illuminate\Support\Collection;
 
+/** My sales «به تفکیک منبع لید» for a Jalali month (own figures only). */
 class CommissionsBySourceChart extends ChartWidget
 {
-    protected static ?string $heading = 'My commissions by original source';
+    use AnalyticsChart;
 
-    protected int|string|array $columnSpan = 1;
+    protected static ?string $heading = 'فروش من به تفکیک منبع لید';
+
+    protected int|string|array $columnSpan = 'full';
+
+    protected static ?string $maxHeight = '260px';
 
     protected function getFilters(): ?array
     {
-        return [
-            '30' => 'Last 30 days',
-            '90' => 'Last 90 days',
-            '365' => 'Last 12 months',
-            'all' => 'All time',
-        ];
+        return ['current' => 'ماه جاری', 'all' => 'کل'];
     }
 
-    protected function periodCutoff(): ?string
+    private function rows(): Collection
     {
-        return $this->filter === null || $this->filter === 'all'
-            ? null
-            : now()->subDays((int) $this->filter)->startOfDay()->toDateTimeString();
+        $month = ($this->filter ?? 'current') === 'all' ? null : Jalali::monthKey(now());
+
+        return collect(app(AgentSalesReport::class)->bySource($month, auth()->id()));
+    }
+
+    // An empty month says so in words instead of leaving a blank plot.
+    public function getDescription(): ?string
+    {
+        return $this->rows()->isEmpty() ? 'داده‌ای یافت نشد.' : null;
     }
 
     protected function getData(): array
     {
-        $cutoff = $this->periodCutoff();
-
-        $rows = Commission::query()
-            ->where('agent_id', auth()->id())
-            ->when($cutoff !== null, fn ($query) => $query->where('sold_at', '>=', $cutoff))
-            ->selectRaw('lead_sources.name as name, sum(commissions.amount) as total')
-            ->join('lead_sources', 'lead_sources.id', '=', 'commissions.original_source_id')
-            ->groupBy('lead_sources.name')
-            ->orderByDesc('total')
-            ->get();
-
-        $palette = ['#6366f1', '#22c55e', '#eab308', '#ef4444', '#a855f7', '#06b6d4', '#f97316'];
+        $rows = $this->rows();
 
         return [
-            'datasets' => [
-                [
-                    'label' => 'Commissions',
-                    'data' => $rows->pluck('total')->map(fn ($v) => (float) $v)->all(),
-                    'backgroundColor' => collect($palette)->take(max(1, $rows->count()))->all(),
-                ],
-            ],
-            'labels' => $rows->pluck('name')->all(),
+            'datasets' => [[
+                'label' => 'تعداد فروش',
+                'data' => $rows->pluck('sales')->all(),
+            ]],
+            'labels' => $rows->pluck('source')->all(),
         ];
-    }
-
-    protected function getType(): string
-    {
-        return 'pie';
     }
 }

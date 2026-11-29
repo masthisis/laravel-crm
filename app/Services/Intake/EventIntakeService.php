@@ -10,14 +10,17 @@ use App\Models\Customer;
 use App\Models\LeadContact;
 use App\Models\LeadEntry;
 use App\Models\LeadSource;
-use App\Models\SourceAttribution;
-use App\Models\UtmRecord;
+use App\Services\Customers\CustomerIdentityResolver;
 use App\Services\Leads\CaptureResult;
 use App\Services\Leads\LeadCaptureService;
+use App\Services\Leads\LegacyLeadPurchaseSync;
+use App\Services\Legacy\LegacyGateway;
+use App\Services\Legacy\LegacyQueryTimeout;
+use App\Services\Legacy\Repositories\LegacyUserRepository;
 use App\Support\Persian;
 use App\Support\PhoneNormalizer;
-use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Event intake (spec 03): every event type maps onto the LeadService
@@ -45,10 +48,6 @@ class EventIntakeService
 
     public const TYPE_CALL_COMPLETED = 'call.completed';
 
-    public const TYPE_UTM_IDENTIFIED = 'utm.identified';
-
-    public const TYPE_ATTRIBUTION_RECORDED = 'attribution.recorded';
-
     public const SUPPORTED = [
         self::TYPE_LEAD_CAPTURED,
         self::TYPE_LEAD_VERIFIED,
@@ -59,8 +58,6 @@ class EventIntakeService
         self::TYPE_INVOICE_PAID,
         self::TYPE_CALL_LOGGED,
         self::TYPE_CALL_COMPLETED,
-        self::TYPE_UTM_IDENTIFIED,
-        self::TYPE_ATTRIBUTION_RECORDED,
     ];
 
     public function __construct(
@@ -83,15 +80,28 @@ class EventIntakeService
             return ['status' => 422, 'result' => 'invalid_event'];
         }
 
-        // Replay-safe: one receipt per event_id.
-        try {
-            CrmEventReceipt::create([
-                'event_id' => $eventId,
-                'type' => $type,
-                'idempotency_key' => $idempotencyKey,
-                'result' => null,
-            ]);
-        } catch (UniqueConstraintViolationException) {
+        // Receipt and work commit together: a handler that throws leaves no
+        // receipt, so the producer's retry with the same event_id is processed.
+        return DB::transaction(fn () => $this->acceptOnce($event, $eventId, $type, $idempotencyKey));
+    }
+
+    /**
+     * @param  array<string, mixed>  $event
+     * @return array{status: int, result: string}
+     */
+    private function acceptOnce(array $event, string $eventId, string $type, ?string $idempotencyKey): array
+    {
+        // Replay-safe: one receipt per event_id. Insert-or-ignore, not a caught
+        // unique violation: on Postgres a failed statement aborts the caller's transaction.
+        $inserted = CrmEventReceipt::query()->insertOrIgnore([
+            'event_id' => $eventId,
+            'type' => $type,
+            'idempotency_key' => $idempotencyKey,
+            'result' => null,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        if ($inserted === 0) {
             return ['status' => 200, 'result' => 'duplicate_event'];
         }
 
@@ -105,8 +115,6 @@ class EventIntakeService
             self::TYPE_INVOICE_CREATED, self::TYPE_INVOICE_PAID => $this->handleInvoice($event, $data),
             self::TYPE_CALL_LOGGED => $this->handleCallLogged($event, $data),
             self::TYPE_CALL_COMPLETED => $this->handleCallCompleted($event, $data),
-            self::TYPE_UTM_IDENTIFIED => $this->handleUtmIdentified($event, $data),
-            self::TYPE_ATTRIBUTION_RECORDED => $this->handleAttributionRecorded($event, $data), // @phpstan-ignore-line
             default => 'unhandled',
         };
 
@@ -207,6 +215,7 @@ class EventIntakeService
             'add_from' => $data['add_from'] ?? null,
             'is_crm_created' => isset($data['crm']) ? (bool) $data['crm'] : null,
             'created_by_operator_id' => $data['operator_id'] ?? null,
+            'blocked' => isset($data['blocked']) ? (int) $data['blocked'] === 1 : null, // the SMS guard reads it
         ], static fn ($v) => $v !== null));
 
         if (! $customer->exists || $customer->isDirty()) {
@@ -259,24 +268,35 @@ class EventIntakeService
 
         $phone = PhoneNormalizer::canonical(is_string($data['phone'] ?? null) ? $data['phone'] : null);
 
+        if ($this->isWebinarSignup($data)) {
+            return $this->captureWebinarSignup($event, $data, $legacyId, $phone);
+        }
+
         /** @var CrmInvoice $invoice */
         $invoice = CrmInvoice::query()->firstOrNew(['legacy_id' => $legacyId]);
 
         $invoice->fill([
             'phone' => $phone ?? $invoice->phone,
-            'customer_id' => $phone !== null
-                ? Customer::findByCanonicalPhone($phone)?->id
-                : $invoice->customer_id,
+            // The legacy user id is the customer id; the phone is the fallback.
+            'customer_id' => isset($data['user_id']) && (int) $data['user_id'] > 0
+                ? (int) $data['user_id']
+                : ($phone !== null ? app(CustomerIdentityResolver::class)->idForPhone($phone) : $invoice->customer_id),
             'tracking_code' => isset($data['trackingcode']) ? (int) $data['trackingcode'] : $invoice->tracking_code,
-            'total' => Persian::toInt(is_string($data['total'] ?? null) ? $data['total'] : null),
-            'discount' => $data['discount'] ?? $invoice->discount,
-            'reagent_code' => $data['reagent_code'] ?? $invoice->reagent_code,
+            // A status-only event must not zero the stored total.
+            'total' => array_key_exists('total', $data) ? Persian::toInt(is_scalar($data['total']) ? (string) $data['total'] : null) : $invoice->total,
+            // Legacy buyers sometimes typed whole sentences into these fields; clip to the column so one row can't stall the poller.
+            'discount' => self::clip($data['discount'] ?? null, 100) ?? $invoice->discount,
+            'reagent_code' => self::clip($data['reagent_code'] ?? null, 100) ?? $invoice->reagent_code,
             'pay_type' => isset($data['pay_type']) ? (int) $data['pay_type'] : $invoice->pay_type,
             'invoice_date' => isset($event['occurred_at']) ? Carbon::parse($event['occurred_at']) : $invoice->invoice_date,
             'status' => isset($data['status']) ? (int) $data['status'] : $invoice->status,
         ]);
 
-        if ($invoice->isPaid() && $invoice->paid_at === null) {
+        // The payment time is the row's update time when the producer sends it. It is
+        // set once; only the creation-date fallback (paid_at = invoice_date) is replaced
+        // by a real time, so a later edit of the order does not move the payment.
+        $fallbackOnly = $invoice->paid_at === null || ($invoice->invoice_date !== null && $invoice->paid_at->equalTo($invoice->invoice_date));
+        if ($invoice->isPaid() && ($invoice->paid_at === null || (isset($data['paid_at']) && $fallbackOnly))) {
             $invoice->paid_at = isset($data['paid_at'])
                 ? Carbon::parse($data['paid_at'])
                 : (isset($event['occurred_at']) ? Carbon::parse($event['occurred_at']) : now());
@@ -293,6 +313,15 @@ class EventIntakeService
                     'product_id' => (int) $productId,
                     'product_name' => is_array($data['product_names'] ?? null) ? ($data['product_names'][$productId] ?? null) : null,
                 ]);
+            }
+        }
+
+        // A paid invoice changes what this lead bought.
+        if ($invoice->isPaid() && $invoice->customer_id !== null && empty($data['bulk']) && app(LegacyGateway::class)->enabled()) {
+            try {
+                app(LegacyLeadPurchaseSync::class)->syncCustomer((int) $invoice->customer_id);
+            } catch (LegacyQueryTimeout) {
+                // the nightly crm:sync-lead-purchases pass catches it up
             }
         }
 
@@ -378,82 +407,41 @@ class EventIntakeService
     }
 
     /**
-     * utm.identified: store/update the visit record (08 §2) — the site
-     * and PWA own capture; the CRM records what arrived.
+     * An arm-invest webinar registration: a zero-total order whose only
+     * product is the webinar product (no rayan_webinar_users row exists).
      *
-     * @param  array<string, mixed>  $event
      * @param  array<string, mixed>  $data
      */
-    private function handleUtmIdentified(array $event, array $data): string
+    private function isWebinarSignup(array $data): bool
     {
-        UtmRecord::create([
-            'link_id' => isset($data['link_id']) ? (int) $data['link_id'] : null,
-            'visitor_token_hash' => $data['visitor_token_hash'] ?? '',
-            'visit_id' => $data['visit_id'] ?? null,
-            'utm_source' => $data['utm_source'] ?? null,
-            'utm_medium' => $data['utm_medium'] ?? null,
-            'utm_campaign' => $data['utm_campaign'] ?? null,
-            'display_name' => $data['display_name'] ?? null,
-            'landing_path' => $data['landing_path'] ?? null,
-            'referrer' => $data['referrer'] ?? null,
-            'user_id' => isset($data['user_id']) ? (int) $data['user_id'] : null,
-            'identification_type' => $data['identification_type'] ?? null,
-            'identified_at' => isset($data['identified_at']) ? Carbon::parse($data['identified_at']) : now(),
-            'phone' => PhoneNormalizer::canonical(is_string($data['phone'] ?? null) ? $data['phone'] : null),
-            'contact_origin' => $data['contact_origin'] ?? null,
-            'contact_ref' => $data['contact_ref'] ?? null,
-            'created_at' => isset($event['occurred_at']) ? Carbon::parse($event['occurred_at']) : now(),
-        ]);
+        $products = is_array($data['products'] ?? null) ? array_map('intval', $data['products']) : [];
 
-        return 'ok';
+        return $products !== []
+            && array_unique($products) === [(int) config('crm.events.webinar_product_id', 65)]
+            && Persian::toInt(is_scalar($data['total'] ?? null) ? (string) $data['total'] : null) === 0;
     }
 
     /**
-     * attribution.recorded: per-lead organic attribution (08 §3), unique
-     * per (origin_table, origin_id) — a replay is a no-op.
-     *
      * @param  array<string, mixed>  $event
      * @param  array<string, mixed>  $data
      */
-    private function handleAttributionRecorded(array $event, array $data): string
+    private function captureWebinarSignup(array $event, array $data, int $legacyId, ?string $phone): string
     {
-        $originTable = (string) ($event['origin_table'] ?? 'starttraining');
-        $originId = (int) ($event['origin_id'] ?? 0);
-
-        $exists = SourceAttribution::query()
-            ->where('origin_table', $originTable)
-            ->where('origin_id', $originId)
-            ->exists();
-
-        if ($exists) {
-            return 'duplicate_attribution';
+        $userId = isset($data['user_id']) && (int) $data['user_id'] > 0 ? (int) $data['user_id'] : null;
+        if ($phone === null && $userId !== null && app(LegacyGateway::class)->enabled()) {
+            $phone = PhoneNormalizer::canonical(app(LegacyUserRepository::class)->findById($userId)?->phone);
         }
 
-        SourceAttribution::create([
-            'origin_table' => $originTable,
-            'origin_id' => $originId,
-            'form' => $data['form'] ?? 'footer',
-            'phone' => PhoneNormalizer::canonical(is_string($data['phone'] ?? null) ? $data['phone'] : null),
-            'event_at' => isset($event['occurred_at']) ? Carbon::parse($event['occurred_at']) : now(),
-            'event_host' => $data['event_host'] ?? null,
-            'event_path' => $data['event_path'] ?? null,
-            'vt_channel' => $data['vt_channel'] ?? 'unknown',
-            'vt_source' => $data['vt_source'] ?? null,
-            'vt_referrer_host' => $data['vt_referrer_host'] ?? null,
-            'vt_host' => $data['vt_host'] ?? null,
-            'vt_section' => $data['vt_section'] ?? null,
-            'vt_category' => $data['vt_category'] ?? null,
-            'vt_post' => $data['vt_post'] ?? null,
-            'vt_landing_path' => $data['vt_landing_path'] ?? null,
-            'ft_channel' => $data['ft_channel'] ?? null,
-            'ft_source' => $data['ft_source'] ?? null,
-            'ft_at' => isset($data['ft_at']) ? Carbon::parse($data['ft_at']) : null,
-            'lnd_channel' => $data['lnd_channel'] ?? null,
-            'lnd_source' => $data['lnd_source'] ?? null,
-            'lnd_at' => isset($data['lnd_at']) ? Carbon::parse($data['lnd_at']) : null,
+        $result = $this->capture->capture('webinar', [
+            'phone' => $phone,
+            'customer_id' => $userId !== null ? $this->resolveCustomerId($userId) : null,
+            'captured_at' => $event['occurred_at'] ?? now(),
+            // Prefixed: rayan_webinar_users ids share this source's origin_ref space.
+            'origin_ref' => 'inv:'.$legacyId,
+            'payload' => ['invoice_id' => $legacyId, 'sub_source' => 'arm-invest'],
         ]);
 
-        return 'ok';
+        return $result->isCaptured() ? 'webinar_signup' : 'webinar_signup_'.$result->status;
     }
 
     private function sourceIdBySlug(string $slug): ?int
@@ -469,22 +457,11 @@ class EventIntakeService
 
     private function resolveCustomerModel(int $legacyUserId, ?string $phone): Customer
     {
-        // In this build the customer id IS the legacy user id (1:1 mirror).
-        $customer = Customer::query()->find($legacyUserId);
+        return app(CustomerIdentityResolver::class)->forLegacyUser($legacyUserId, $phone);
+    }
 
-        if ($customer === null) {
-            $customer = $phone !== null ? Customer::findByCanonicalPhone($phone) : null;
-        }
-
-        if ($customer === null) {
-            // Create a stub account so the link is never lost.
-            $customer = new Customer;
-            $customer->id = $legacyUserId;
-            $customer->name = '';
-            $customer->phone = $phone;
-            $customer->save();
-        }
-
-        return $customer;
+    private static function clip(mixed $value, int $length): ?string
+    {
+        return $value === null ? null : mb_substr(trim((string) $value), 0, $length);
     }
 }

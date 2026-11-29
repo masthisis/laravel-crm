@@ -18,11 +18,9 @@ class CallLogs extends Page
 {
     protected static ?string $navigationIcon = 'heroicon-o-phone-arrow-down-left';
 
-    protected static ?string $navigationGroup = 'کارتابل فروش';
+    protected static ?string $title = 'گزارش';
 
-    protected static ?string $title = 'گزارش تماس';
-
-    protected static ?int $navigationSort = 2;
+    protected static ?int $navigationSort = 5;
 
     protected static string $view = 'filament.agent.pages.call-logs';
 
@@ -86,10 +84,12 @@ class CallLogs extends Page
             $query->where('phone', 'like', "%{$needle}%");
         }
 
-        $contacts = LeadContact::query()->pluck('name', 'phone');
+        $calls = $query->orderByDesc('called_at')->limit(300)->get();
+        // Names of the shown calls only (the whole contact table is 100k+ rows).
+        $contacts = LeadContact::query()->whereIn('phone', $calls->pluck('phone')->filter()->unique()->values())->pluck('name', 'phone');
         $operators = User::query()->pluck('name', 'exten');
 
-        $this->rows = $query->orderByDesc('called_at')->limit(300)->get()->map(static function (CrmCallLog $call) use ($contacts, $operators) {
+        $this->rows = $calls->map(static function (CrmCallLog $call) use ($contacts, $operators) {
             return [
                 'id' => $call->id,
                 'phone' => $call->phone,
